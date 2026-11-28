@@ -190,6 +190,7 @@ class AppConfig:
     region_interval_ms: int = 220
     show_region_border: bool = True
     ocr_stabilize: bool = True
+    fullscreen_auto_focus: bool = True  # Auto-focuses huge/fullscreen selections onto the lower subtitle band
 
     # Subtitle auto-hide & tray behavior
     auto_hide_seconds: int = 6      # 0 = never hide; otherwise fade out after N seconds of no new lines

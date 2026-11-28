@@ -844,6 +844,8 @@ class LyricsSubtitleWindow(QWidget):
         self._auto_bg_alpha = 0.0
         self._target_auto_bg_alpha = 0.0
         self._luma_busy = False
+        self._luma_capturer: Optional[FastWin32ScreenCapturer] = None
+        self._luma_lock = threading.Lock()
 
         self.setWindowTitle("轻译悬浮字幕")
         self.setWindowFlags(
@@ -878,9 +880,9 @@ class LyricsSubtitleWindow(QWidget):
         self._anim_timer.setInterval(25)
         self._anim_timer.timeout.connect(self._step_animation)
 
-        # Ultra-light 850ms backdrop brightness sampler (reads <150px behind overlay via WDA-invisible capture)
+        # Ultra-light 1.5s backdrop brightness sampler reusing one persistent buffer (0 DWM handle churn)
         self._luma_timer = QTimer(self)
-        self._luma_timer.setInterval(850)
+        self._luma_timer.setInterval(1500)
         self._luma_timer.timeout.connect(self._schedule_luma_sample)
         self._luma_timer.start()
 
@@ -1090,32 +1092,44 @@ class LyricsSubtitleWindow(QWidget):
 
     def _schedule_luma_sample(self) -> None:
         st = self.cfg_mgr.config.style
-        if not st.auto_contrast_bg or not self.isVisible() or (self._auto_hidden and not self._hovered):
+        # Skip completely if user manually enabled a visible backdrop or auto-contrast is disabled
+        if not st.auto_contrast_bg or int(st.bg_opacity) >= 85 or not self.isVisible() or (self._auto_hidden and not self._hovered):
             if self._target_auto_bg_alpha > 0.0:
                 self._target_auto_bg_alpha = 0.0
                 self._ensure_anim_running()
             return
         if self._luma_busy:
             return
-        # Sample only the lower subtitle strip (WDA_EXCLUDEFROMCAPTURE keeps our own overlay invisible!)
         geo = self.geometry()
         sample_rect = QRect(geo.x() + 24, geo.y() + max(36, geo.height() // 2), max(40, geo.width() - 48), max(24, geo.height() // 2 - 8))
         px, py, pw, ph, _ = logical_rect_to_physical(sample_rect)
         self._luma_busy = True
 
         def job() -> None:
-            cap = FastWin32ScreenCapturer()
             try:
-                bgr = cap.grab_bgr(px, py, pw, ph, max_side=24)
+                with self._luma_lock:
+                    if self._luma_capturer is None:
+                        self._luma_capturer = FastWin32ScreenCapturer()
+                    bgr = self._luma_capturer.grab_bgr(px, py, pw, ph, max_side=24)
                 if bgr is not None and bgr.size > 0:
-                    # Fast Rec.601 average luminance (0..255) over tiny ~24x6 patch
                     luma = float(0.114 * bgr[:, :, 0].mean() + 0.587 * bgr[:, :, 1].mean() + 0.299 * bgr[:, :, 2].mean())
                     self._luma_sampled.emit(luma)
+            except Exception:
+                pass
             finally:
-                cap.close()
                 self._luma_busy = False
 
         threading.Thread(target=job, daemon=True, name="SubLumaProbe").start()
+
+    def closeEvent(self, event) -> None:
+        self._luma_timer.stop()
+        self._alt_timer.stop()
+        self._anim_timer.stop()
+        with self._luma_lock:
+            if self._luma_capturer is not None:
+                self._luma_capturer.close()
+                self._luma_capturer = None
+        super().closeEvent(event)
 
     def _on_luma_sampled(self, luma: float) -> None:
         if not self.cfg_mgr.config.style.auto_contrast_bg:

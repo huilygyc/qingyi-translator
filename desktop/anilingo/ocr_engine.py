@@ -119,9 +119,9 @@ class ScreenOCREngine:
 
         h, w = bgr.shape[:2]
         proc = bgr
-        # For large / fullscreen regions, downscale early so PP-OCRv6 stays fast & lightweight
-        if large_region and max(w, h) > 960:
-            scale = 960.0 / float(max(w, h))
+        # For large / fullscreen regions, downscale early so det stays lightweight
+        if large_region and max(w, h) > 864:
+            scale = 864.0 / float(max(w, h))
             proc = cv2.resize(bgr, (max(32, int(w * scale)), max(32, int(h * scale))), interpolation=cv2.INTER_AREA)
         elif h < 34:
             # Only upscale very tiny subtitle crops (< 34px tall) to preserve sub-50ms speed
@@ -129,19 +129,68 @@ class ScreenOCREngine:
             proc = cv2.resize(bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_LINEAR)
 
         ocr = self._ensure_ocr()
+        boxes = None
+        txts: List[str] = []
+        scores: List[float] = []
+
         with self._ocr_lock:
-            result = ocr(proc)
+            used_det_first = False
+            if large_region and hasattr(ocr, "text_det") and hasattr(ocr, "crop_text_regions") and hasattr(ocr, "recognize_txt"):
+                try:
+                    if ocr.text_det is None and hasattr(ocr, "_load_det_model"):
+                        ocr._load_det_model()
+                    det_out = ocr.text_det(proc)
+                    det_boxes = getattr(det_out, "boxes", None)
+                    if det_boxes is None or len(det_boxes) == 0:
+                        self._last_mean_score = 0.0
+                        return ""
+                    # Pre-rec box filtering: skip running heavy neural rec on 30+ irrelevant tabs/menus/taskbar boxes!
+                    chosen_boxes = det_boxes
+                    if len(det_boxes) > 8:
+                        proc_h = float(proc.shape[0])
+                        sub_boxes = [
+                            b for b in det_boxes
+                            if float(min(pt[1] for pt in b)) >= proc_h * 0.54
+                            and float(max(pt[1] for pt in b)) <= proc_h * 0.96
+                        ]
+                        if sub_boxes:
+                            chosen_boxes = np.array(sub_boxes[-6:])
+                        else:
+                            # Fallback to top 8 largest-height text blocks (main headlines/dialogues)
+                            ranked = sorted(
+                                det_boxes,
+                                key=lambda b: float(max(pt[1] for pt in b) - min(pt[1] for pt in b)),
+                                reverse=True,
+                            )
+                            chosen_boxes = np.array(ranked[:8])
+                    crops = ocr.crop_text_regions(proc, chosen_boxes)
+                    if not crops:
+                        self._last_mean_score = 0.0
+                        return ""
+                    rec_out = ocr.recognize_txt(crops)
+                    boxes = chosen_boxes
+                    txts = list(getattr(rec_out, "txts", None) or [])
+                    scores = list(getattr(rec_out, "scores", None) or [1.0] * len(txts))
+                    used_det_first = True
+                except Exception:
+                    used_det_first = False
 
-        if result is None or not getattr(result, "txts", None):
+            if not used_det_first:
+                result = ocr(proc)
+                if result is None or not getattr(result, "txts", None):
+                    self._last_mean_score = 0.0
+                    return ""
+                boxes = getattr(result, "boxes", None)
+                txts = list(result.txts)
+                scores = list(getattr(result, "scores", [1.0] * len(txts)))
+
+        if not txts:
+            self._last_mean_score = 0.0
             return ""
-
-        boxes = getattr(result, "boxes", None)
-        txts = list(result.txts)
-        scores = list(getattr(result, "scores", [1.0] * len(txts)))
 
         items: List[Tuple[float, float, str]] = []
         valid_scores: List[float] = []
-        min_score = 0.62 if large_region else 0.50
+        min_score = 0.60 if large_region else 0.50
         for idx, txt in enumerate(txts):
             score = float(scores[idx]) if idx < len(scores) else 1.0
             clean = (txt or "").strip()
@@ -162,15 +211,6 @@ class ScreenOCREngine:
 
         self._last_mean_score = sum(valid_scores) / max(1, len(valid_scores))
         items.sort(key=lambda it: (round(it[0] / 18.0), it[1]))
-        # On fullscreen regions with lots of cluttered UI/tabs/taskbar text, prefer the lower subtitle zone
-        if large_region and len(items) > 8:
-            proc_h = float(proc.shape[0])
-            bottom_items = [it for it in items if it[0] >= proc_h * 0.52 and it[0] <= proc_h * 0.94]
-            if bottom_items:
-                items = bottom_items[-4:]
-            else:
-                items = items[-6:]
-
         merged = self._join_subtitle_fragments([it[2] for it in items])
         if large_region and len(merged) > 180:
             merged = merged[:180].strip()

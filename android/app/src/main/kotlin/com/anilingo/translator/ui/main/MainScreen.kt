@@ -24,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -33,8 +34,10 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,10 +53,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anilingo.translator.engine.MobileReleaseInfo
 import com.anilingo.translator.engine.MobileTranslator
+import com.anilingo.translator.engine.MobileUpdater
 import com.anilingo.translator.model.AppStateBus
 import com.anilingo.translator.model.MOBILE_LYRICS_PRESETS
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 private val CanvasBg = Color(0xFFF5F7FA)
 private val CardWhite = Color(0xFFFFFFFF)
@@ -539,6 +547,24 @@ private fun EngineSettingsTab() {
     var pcLan by remember(cfg.pcLanUrl) { mutableStateOf(cfg.pcLanUrl) }
     var syncMsg by remember { mutableStateOf("") }
 
+    val installedVer = remember { MobileUpdater.getInstalledVersion(ctx) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var downloadingApk by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var updateStatus by remember { mutableStateOf("") }
+    var availableRelease by remember { mutableStateOf<MobileReleaseInfo?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(Unit) {
+        runCatching {
+            val info = MobileUpdater.fetchLatestRelease()
+            if (MobileUpdater.isNewer(info.version, installedVer)) {
+                availableRelease = info
+                updateStatus = "发现新版本 v${info.version}，可直接点击下方按钮一键更新"
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -623,6 +649,115 @@ private fun EngineSettingsTab() {
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("保存设置")
+                }
+            }
+        }
+
+        CleanCard {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("软件版本与在线更新", color = TextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("当前版本：轻译 v$installedVer", color = TextSub, fontSize = 12.5.sp)
+                }
+                OutlinedButton(
+                    enabled = !checkingUpdate && !downloadingApk,
+                    onClick = {
+                        scope.launch {
+                            checkingUpdate = true
+                            updateStatus = "正在检查最新版本..."
+                            runCatching { MobileUpdater.fetchLatestRelease() }
+                                .onSuccess { info ->
+                                    if (MobileUpdater.isNewer(info.version, installedVer)) {
+                                        availableRelease = info
+                                        updateStatus = "发现新版本 v${info.version}，可直接在应用内下载安装"
+                                    } else {
+                                        availableRelease = null
+                                        updateStatus = "当前已是最新版本（v$installedVer）"
+                                    }
+                                }
+                                .onFailure { err ->
+                                    updateStatus = "检查失败：${err.message ?: "请检查网络连接"}"
+                                }
+                            checkingUpdate = false
+                        }
+                    },
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text(if (checkingUpdate) "检查中..." else "检查更新", fontSize = 12.5.sp)
+                }
+            }
+
+            if (updateStatus.isNotBlank()) {
+                Text(updateStatus, color = PrimaryBlue, fontSize = 12.5.sp)
+            }
+
+            val rel = availableRelease
+            if (rel != null) {
+                Text(
+                    text = rel.releaseNotes,
+                    color = TextSub,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                )
+                if (downloadingApk) {
+                    LinearProgressIndicator(
+                        progress = { downloadProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PrimaryBlue,
+                        trackColor = Color(0xFFE2E8F0)
+                    )
+                }
+                val sizeMb = if (rel.apkSize > 0) " · ${"%.1f".format(rel.apkSize / (1024.0 * 1024.0))} MB" else ""
+                Button(
+                    enabled = !downloadingApk && rel.apkUrl.isNotBlank(),
+                    onClick = {
+                        val readyFile = downloadedApkFile
+                        if (readyFile != null && readyFile.exists()) {
+                            MobileUpdater.triggerApkInstall(ctx, readyFile)
+                            return@Button
+                        }
+                        scope.launch {
+                            downloadingApk = true
+                            downloadProgress = 0f
+                            updateStatus = "正在下载新版安装包 v${rel.version}..."
+                            runCatching {
+                                MobileUpdater.downloadApk(ctx, rel.apkUrl) { dl, total ->
+                                    scope.launch(Dispatchers.Main) {
+                                        if (total > 0) {
+                                            downloadProgress = dl.toFloat() / total.toFloat()
+                                            val pct = (downloadProgress * 100).toInt().coerceIn(0, 100)
+                                            updateStatus = "正在下载 v${rel.version}... $pct% (${"%.1f".format(dl / (1024.0 * 1024.0))} MB)"
+                                        }
+                                    }
+                                }
+                            }.onSuccess { apkFile ->
+                                downloadedApkFile = apkFile
+                                downloadingApk = false
+                                updateStatus = "下载完成，正在调起系统安装程序..."
+                                withContext(Dispatchers.Main) {
+                                    MobileUpdater.triggerApkInstall(ctx, apkFile)
+                                }
+                            }.onFailure { err ->
+                                downloadingApk = false
+                                updateStatus = "下载失败：${err.message ?: "网络异常，请重试"}"
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = when {
+                            downloadingApk -> "正在下载更新..."
+                            downloadedApkFile?.exists() == true -> "立即安装 v${rel.version}"
+                            else -> "应用内一键更新 v${rel.version}$sizeMb"
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }

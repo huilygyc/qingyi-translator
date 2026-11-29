@@ -53,20 +53,46 @@ jobs:
             run_desktop.py
           Compress-Archive -Path "dist_win\轻译" -DestinationPath "..\QingYi-Windows-x64.zip" -Force
 
-      - name: Publish Windows EXE Zip & Android APK Release
+      - name: Build In-App Hot-Patch & Update Manifest
+        shell: pwsh
+        run: |
+          @'
+          - **双端应用内一键检查与自动更新（告别每次去 GitHub 手动下载重装）**：
+            - **Windows 桌面端双模式在线更新**：
+              - 常规功能与优化更新自动走 **~60 KB 增量热更新通道**，应用内校验 SHA-256 与代码语法完整性后原子切换并自动重启，约 **2 秒**完成升级；内置启动崩溃自动回滚保护。
+              - 当底层依赖或运行库变动时，自动切换为 **完整便携包应用内下载与原地替换**，全程保留 `data/` 目录中的个人配置、词表与翻译历史并自动重启。
+              - 支持 **启动 3.5 秒后静默检查**（可在「偏好设置」自由关闭）、侧边栏新版提醒胶囊、托盘菜单快捷检查，以及「跳过此版本」与下载实时进度/取消。
+            - **Android 手机端应用内一键更新**：
+              - 在「偏好设置 -> 软件版本与在线更新」中自动检测新版本，支持应用内流式下载新版 `QingYi-Android.apk` 并直接调起系统安装器完成覆盖升级，无需再跳转 GitHub。
+          '@ | Set-Content -Path "release_notes.txt" -Encoding UTF8
+          python scripts/build_update_artifacts.py `
+            --tag "${{ github.ref_name }}" `
+            --title "轻译 ${{ github.ref_name }}（双端应用内一键自动更新 · 60 KB 秒级热更新 · 完整包自动替换）" `
+            --notes-file "release_notes.txt" `
+            --out-dir "." `
+            --full-zip "QingYi-Windows-x64.zip" `
+            --apk "downloads/QingYi-Android.apk"
+
+      - name: Publish Windows EXE Zip, Hot-Patch, Manifest & Android APK Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: "轻译 ${{ github.ref_name }}（悬浮弹幕/字幕零重绘丝滑拖动 · HiDPI 行缓存提速 30 倍）"
+          name: "轻译 ${{ github.ref_name }}（双端应用内一键自动更新 · 60 KB 秒级热更新 · 完整包自动替换）"
           body: |
             ### 更新内容
-            - **彻底解决移动悬浮弹幕/字幕明显卡顿的问题（桌面端）**：
-              - **零重绘原生级丝滑拖动**：移除拖动过程中每像素触发的全量重绘，拖动期间暂停后台亮度抓屏与非必要动画并缓存屏幕磁吸中线；实测连续拖动耗时由 `67.3 ms/次`（约 14 FPS）降至 **`0.20 ms/次`**，拖动与拉伸缩放均可达原生高刷跟手体验。
-              - **HiDPI 矢量文字按行离屏缓存（LRU）**：将矢量圆角描边、柔光投影、渐变填充与词表角色名高亮按行缓存为高分屏贴图，弹幕 3 气泡与双语字幕重绘耗时由 `53～103 ms/帧` 降至 **`1.8～2.0 ms/帧`**（提速 30～50 倍），显著提升淡入上浮、流式语音预览呼吸灯、磁吸对齐与缩放窗口的流畅度。
+            - **双端应用内一键检查与自动更新（告别每次去 GitHub 手动下载重装）**：
+              - **Windows 桌面端双模式在线更新**：
+                - 常规功能与优化更新自动走 **~60 KB 增量热更新通道**，应用内校验 SHA-256 与代码语法完整性后原子切换并自动重启，约 **2 秒**完成升级；内置启动崩溃自动回滚保护。
+                - 当底层依赖或运行库变动时，自动切换为 **完整便携包应用内下载与原地替换**，全程保留 `data/` 目录中的个人配置、词表与翻译历史并自动重启。
+                - 支持 **启动 3.5 秒后静默检查**（可在「偏好设置」自由关闭）、侧边栏新版提醒胶囊、托盘菜单快捷检查，以及「跳过此版本」与下载实时进度/取消。
+              - **Android 手机端应用内一键更新**：
+                - 在「偏好设置 -> 软件版本与在线更新」中自动检测新版本，支持应用内流式下载新版 `QingYi-Android.apk` 并直接调起系统安装器完成覆盖升级，无需再跳转 GitHub。
 
             ### 下载安装说明
-            1. **Windows 电脑免安装便携版 (`QingYi-Windows-x64.zip`)**：下载解压后双击 `轻译/轻译.exe` 即可打开浅色控制面板。开源软件暂未购买商业代码签名证书，首次运行若遇 Windows Defender 提示，点击“更多信息” -> “仍要运行”即可。
-            2. **Android 手机全局悬浮窗版 (`QingYi-Android.apk`)**：下载安装至 Android 手机，开启悬浮窗权限即可使用。
+            1. **Windows 电脑免安装便携版 (`QingYi-Windows-x64.zip`)**：首次下载解压后双击 `轻译/轻译.exe` 即可打开浅色控制面板；**从 `v1.5.0` 起后续新版本可直接在软件内一键更新并自动重启**。开源软件暂未购买商业代码签名证书，首次运行若遇 Windows Defender 提示，点击“更多信息” -> “仍要运行”即可。
+            2. **Android 手机全局悬浮窗版 (`QingYi-Android.apk`)**：安装至 Android 手机并开启悬浮窗权限；**从 `v1.5.0` 起后续新版本可在「偏好设置」内一键下载并直接安装升级**。
           files: |
+            update_manifest.json
+            QingYi-HotPatch.zip
             QingYi-Windows-x64.zip
             downloads/QingYi-Android.apk

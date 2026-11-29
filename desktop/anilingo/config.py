@@ -192,9 +192,11 @@ class AppConfig:
     ocr_stabilize: bool = True
     fullscreen_auto_focus: bool = True  # Auto-focuses huge/fullscreen selections onto the lower subtitle band
 
-    # Subtitle auto-hide & tray behavior
+    # Subtitle auto-hide, tray behavior & in-app auto-updater
     auto_hide_seconds: int = 6      # 0 = never hide; otherwise fade out after N seconds of no new lines
     minimize_to_tray_on_close: bool = True
+    auto_check_update: bool = True
+    skipped_update_version: str = ""
 
     # Audio capture & ASR settings
     audio_source: str = "loopback"  # "loopback" (电脑声音) | "mic" (说话麦克风)

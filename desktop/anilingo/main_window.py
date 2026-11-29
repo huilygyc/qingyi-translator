@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
-import json
+import os
 import threading
 import time
-import urllib.request
-import webbrowser
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QLinearGradient, QPainter, QPixmap
@@ -46,6 +45,14 @@ from .config import ConfigManager, SubtitleEntry
 from .lan_server import LanBridgeServer, get_local_lan_ip
 from .ocr_engine import ScreenOCREngine
 from .translator import TranslationService
+from .update_dialog import UpdateDialog
+from .updater import (
+    UpdateInfo,
+    fetch_latest_release,
+    is_newer_version,
+    launch_full_update_helper,
+    relaunch_self_after_hotpatch,
+)
 from .ui_overlays import (
     FloatingQuickPanel,
     HotkeyRecorderEdit,
@@ -96,7 +103,7 @@ class WorkerBridge(QObject):
     status_message = Signal(str)
     devices_loaded = Signal(object)
     empty_screen = Signal()
-    update_checked = Signal(str, str)  # (latest_tag, release_url)
+    update_checked = Signal(object, str, bool)  # (UpdateInfo | None, err_msg, manual)
 
 
 class MainWindow(QMainWindow):
@@ -123,6 +130,9 @@ class MainWindow(QMainWindow):
         self._active_selector: Optional[RegionSelectorOverlay] = None
         self._active_snip_card: Optional[SnipResultCard] = None
         self._cached_audio_devs: dict = {"loopback": [], "mic": []}
+        self._on_release_single_instance: Optional[Callable[[], None]] = None
+        self._latest_update_info: Optional[UpdateInfo] = None
+        self._update_check_busy: bool = False
 
         self.setWindowTitle("轻译 — 实时屏幕与声音字幕翻译")
         self.setWindowIcon(create_app_icon())
@@ -191,6 +201,8 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._register_configured_hotkeys()
         QTimer.singleShot(120, self._post_show_warmup)
+        if self.cfg_mgr.config.auto_check_update:
+            QTimer.singleShot(3500, lambda: self._check_github_update(manual=False))
 
     def _post_show_warmup(self) -> None:
         def bg_init() -> None:
@@ -411,6 +423,30 @@ class MainWindow(QMainWindow):
             s_lay.addWidget(btn)
 
         s_lay.addStretch()
+
+        # Subtle sidebar pill revealed only when a newer release is available
+        self.btn_sidebar_update = QPushButton("发现新版本")
+        self.btn_sidebar_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sidebar_update.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #EFF6FF;
+                color: #2563EB;
+                border: 1px solid #BFDBFE;
+                border-radius: 9px;
+                padding: 7px 10px;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background-color: #DBEAFE;
+                color: #1D4ED8;
+            }
+            """
+        )
+        self.btn_sidebar_update.clicked.connect(self._open_update_dialog_if_available)
+        self.btn_sidebar_update.hide()
+        s_lay.addWidget(self.btn_sidebar_update)
 
         # Clean sidebar bottom switches
         self.chk_sub_vis = QCheckBox("显示悬浮字幕")
@@ -952,9 +988,13 @@ class MainWindow(QMainWindow):
         ver_row = QHBoxLayout()
         ver_lbl = QLabel(f"轻译 v{__version__}")
         ver_lbl.setProperty("role", "caption")
-        self.btn_check_upd = QPushButton("检查新版本")
-        self.btn_check_upd.clicked.connect(self._check_github_update)
+        self.chk_auto_update = QCheckBox("启动时自动检查更新")
+        self.chk_auto_update.setChecked(self.cfg_mgr.config.auto_check_update)
+        self.btn_check_upd = QPushButton("检查并更新")
+        self.btn_check_upd.clicked.connect(lambda: self._check_github_update(manual=True))
         ver_row.addWidget(ver_lbl)
+        ver_row.addSpacing(12)
+        ver_row.addWidget(self.chk_auto_update)
         ver_row.addSpacing(12)
         ver_row.addWidget(self.btn_check_upd)
         ver_row.addStretch()
@@ -981,9 +1021,11 @@ class MainWindow(QMainWindow):
         act_unlock.triggered.connect(self._toggle_lock_overlay)
         act_center = QAction("复位字幕到底部居中", self)
         act_center.triggered.connect(self.lyrics_win.reset_position_center)
+        act_upd = QAction("检查并更新版本", self)
+        act_upd.triggered.connect(lambda: (self.bring_panel_to_front(), self._check_github_update(manual=True)))
         act_quit = QAction("退出轻译", self)
         act_quit.triggered.connect(self.quit_application)
-        for a in (act_show, act_snip, act_unlock, act_center, act_quit):
+        for a in (act_show, act_snip, act_unlock, act_center, act_upd, act_quit):
             menu.addAction(a)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
@@ -1489,6 +1531,7 @@ class MainWindow(QMainWindow):
         cfg.auto_hide_seconds = int(self.combo_autohide.currentData() or 0)
         cfg.minimize_to_tray_on_close = self.chk_tray_close.isChecked()
         cfg.fullscreen_auto_focus = self.chk_fs_focus.isChecked()
+        cfg.auto_check_update = self.chk_auto_update.isChecked()
         if cfg.llm_api_key and cfg.trans_engine == "auto_free":
             cfg.trans_engine = "deepseek"
             idx_ds = self.engine_quick_combo.findData("deepseek")
@@ -1498,40 +1541,76 @@ class MainWindow(QMainWindow):
         self.translator.clear_cache()
         self._set_status("偏好设置已保存")
 
-    def _check_github_update(self) -> None:
-        self.btn_check_upd.setEnabled(False)
-        self.btn_check_upd.setText("检查中...")
+    def _check_github_update(self, manual: bool = True) -> None:
+        if self._update_check_busy:
+            return
+        self._update_check_busy = True
+        if manual:
+            self.btn_check_upd.setEnabled(False)
+            self.btn_check_upd.setText("检查中...")
 
         def fetch() -> None:
             try:
-                url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-                req = urllib.request.Request(url, headers={"User-Agent": f"QingYi/{__version__}"})
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-                tag = str(data.get("tag_name", "")).strip()
-                html_url = str(data.get("html_url", f"https://github.com/{GITHUB_REPO}/releases"))
-                self.bridge.update_checked.emit(tag, html_url)
-            except Exception:
-                self.bridge.update_checked.emit("ERROR", "")
+                info = fetch_latest_release(GITHUB_REPO, timeout=8.0)
+                self.bridge.update_checked.emit(info, "", manual)
+            except Exception as exc:
+                self.bridge.update_checked.emit(None, str(exc), manual)
 
-        threading.Thread(target=fetch, daemon=True).start()
+        threading.Thread(target=fetch, daemon=True, name="UpdateCheck").start()
 
-    def _on_update_checked(self, latest_tag: str, html_url: str) -> None:
+    def _on_update_checked(self, info: Optional[UpdateInfo], err_msg: str, manual: bool) -> None:
+        self._update_check_busy = False
         self.btn_check_upd.setEnabled(True)
-        self.btn_check_upd.setText("检查新版本")
-        if latest_tag == "ERROR" or not latest_tag:
-            QMessageBox.information(self, "检查更新", "连接 GitHub 失败，请稍后重试。")
+        self.btn_check_upd.setText("检查并更新")
+
+        if info is None:
+            if manual:
+                QMessageBox.information(self, "检查更新", err_msg or "连接更新服务器失败，请稍后重试。")
             return
-        cur_v = f"v{__version__}"
-        if latest_tag != cur_v and latest_tag > cur_v:
-            reply = QMessageBox.question(
-                self,
-                "发现新版本",
-                f"当前版本：{cur_v}\n最新版本：{latest_tag}\n\n是否立即前往 GitHub 下载更新？",
-            )
-            if reply == QMessageBox.StandardButton.Yes and html_url:
-                webbrowser.open(html_url)
+
+        if is_newer_version(info.version, __version__):
+            self._latest_update_info = info
+            self.btn_sidebar_update.setText(f"发现新版 v{info.version}")
+            self.btn_sidebar_update.show()
+            if manual or info.version != self.cfg_mgr.config.skipped_update_version:
+                self._open_update_dialog(info)
         else:
-            QMessageBox.information(self, "检查更新", f"当前已是最新版本（{cur_v}）。")
+            self.btn_sidebar_update.hide()
+            if manual:
+                QMessageBox.information(self, "检查更新", f"当前已是最新版本（轻译 v{__version__}）。")
+
+    def _open_update_dialog_if_available(self) -> None:
+        if self._latest_update_info is not None:
+            self._open_update_dialog(self._latest_update_info)
+        else:
+            self._check_github_update(manual=True)
+
+    def _open_update_dialog(self, info: UpdateInfo) -> None:
+        dlg = UpdateDialog(info, self)
+        dlg.version_skipped.connect(self._on_skip_update_version)
+        dlg.request_apply_and_restart.connect(self._apply_update_and_restart)
+        dlg.exec()
+
+    def _on_skip_update_version(self, ver: str) -> None:
+        self.cfg_mgr.config.skipped_update_version = ver
+        self.cfg_mgr.save()
+        self._set_status(f"已跳过 v{ver} 自动提醒")
+
+    def _apply_update_and_restart(self, mode: str, payload_path: str) -> None:
+        """Flushes user state, releases single-instance IPC socket, launches updater/new EXE, and quits cleanly."""
+        self.cfg_mgr.flush_pending_writes()
+        self.cfg_mgr.save()
+        if self._on_release_single_instance is not None:
+            try:
+                self._on_release_single_instance()
+            except Exception:
+                pass
+        pid = os.getpid()
+        if mode == "hotpatch":
+            relaunch_self_after_hotpatch(pid)
+        elif mode == "full_zip" and payload_path:
+            launch_full_update_helper(Path(payload_path), pid)
+        self.quit_application()
 
     def _get_latest_sub_dict(self) -> dict:
         o, t = self.lyrics_win.current_subtitle()

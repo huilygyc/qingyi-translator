@@ -1,5 +1,6 @@
 package com.anilingo.translator.overlay
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -10,7 +11,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -22,8 +25,12 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -34,6 +41,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.anilingo.translator.MainActivity
 import com.anilingo.translator.engine.MobileAudioEngine
 import com.anilingo.translator.engine.MobileOcrEngine
@@ -53,11 +61,16 @@ import kotlin.math.abs
 
 /**
  * System-wide Floating Lyrics & Screen/Audio Real-time Translator Service.
- * Floats cleanly above Bilibili, MX Player, VLC, YouTube, Netflix, browsers, or games.
+ * Android 14/15/16 (targetSdk 36) compliant:
+ * - Invokes MediaProjection#createVirtualDisplay strictly ONCE per projection token.
+ * - Uses ImageReader.OnImageAvailableListener + frame cache so paused/static video & manga screens capture reliably.
+ * - Handles portrait/landscape rotation via VirtualDisplay#resize + setSurface without recreating VirtualDisplay.
  */
 class FloatingTranslatorService : Service() {
 
     companion object {
+        private const val TAG = "FloatingTranslatorSvc"
+
         const val ACTION_START_OVERLAY = "com.anilingo.action.START_OVERLAY"
         const val ACTION_STOP_OVERLAY = "com.anilingo.action.STOP_OVERLAY"
         const val ACTION_GRANT_PROJECTION = "com.anilingo.action.GRANT_PROJECTION"
@@ -80,6 +93,9 @@ class FloatingTranslatorService : Service() {
     private val ocrEngine = MobileOcrEngine()
     private lateinit var audioEngine: MobileAudioEngine
 
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+
     private var rootContainer: LinearLayout? = null
     private var toolbarScroll: HorizontalScrollView? = null
     private var lyricsView: LyricsCanvasView? = null
@@ -94,6 +110,15 @@ class FloatingTranslatorService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var vdWidth = 0
+    private var vdHeight = 0
+    private var vdDpi = 0
+
+    private val frameLock = Any()
+    private var latestFrameBitmap: Bitmap? = null
+    @Volatile
+    private var latestFrameSeq: Long = 0L
+
     private var screenLoopJob: Job? = null
     private var autoHideJob: Job? = null
     private var prevClearJob: Job? = null
@@ -105,6 +130,10 @@ class FloatingTranslatorService : Service() {
         super.onCreate()
         AppStateBus.init(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        captureThread = HandlerThread("QingYiScreenCap").apply { start() }
+        captureHandler = Handler(captureThread!!.looper)
+
         audioEngine = MobileAudioEngine(this, serviceScope) { src, orig ->
             serviceScope.launch {
                 val trans = MobileTranslator.translate(orig)
@@ -138,7 +167,7 @@ class FloatingTranslatorService : Service() {
             }
             ACTION_START_REGION_PICKER -> showRegionPicker("mark_region")
             ACTION_START_SNIP -> {
-                if (mediaProjection == null) {
+                if (mediaProjection == null || virtualDisplay == null) {
                     requestProjectionViaActivity("snip")
                 } else {
                     showRegionPicker("snip")
@@ -148,25 +177,58 @@ class FloatingTranslatorService : Service() {
             ACTION_TOGGLE_AUDIO -> toggleAudio()
             ACTION_UNLOCK_TOUCH -> setClickThroughLock(false)
         }
-        return START_STICKY
+        // START_NOT_STICKY guarantees Android never re-delivers an already-consumed MediaProjection token
+        return START_NOT_STICKY
     }
 
-    private fun startSafeForeground(includeMediaProjection: Boolean, includeMicrophone: Boolean) {
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncVirtualDisplayOrientationIfNeeded()
+        // Keep floating subtitle comfortably inside the new portrait/landscape screen bounds
+        val container = rootContainer ?: return
+        val params = overlayParams ?: return
+        val (sw, sh, _) = getRealScreenMetrics()
+        params.x = params.x.coerceIn(0, (sw - dp(120f)).coerceAtLeast(0))
+        params.y = params.y.coerceIn(dp(24f), (sh - dp(96f)).coerceAtLeast(dp(24f)))
+        runCatching { windowManager.updateViewLayout(container, params) }
+    }
+
+    private fun startSafeForeground(includeMediaProjection: Boolean, includeMicrophone: Boolean): Boolean {
         val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            if (includeMediaProjection) fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            if (includeMicrophone) fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            startForeground(NOTIF_ID, notif, fgType)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgType = if (includeMediaProjection) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val wantMic = includeMicrophone && hasMicPerm
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                if (includeMediaProjection) fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (wantMic) fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(NOTIF_ID, notif, fgType)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var fgType = 0
+                if (includeMediaProjection) fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (wantMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (fgType != 0) startForeground(NOTIF_ID, notif, fgType) else startForeground(NOTIF_ID, notif)
             } else {
-                0
+                startForeground(NOTIF_ID, notif)
             }
-            if (fgType != 0) startForeground(NOTIF_ID, notif, fgType) else startForeground(NOTIF_ID, notif)
-        } else {
-            startForeground(NOTIF_ID, notif)
+            true
+        } catch (se: SecurityException) {
+            Log.e(TAG, "startForeground failed (proj=$includeMediaProjection, mic=$wantMic)", se)
+            // Fall back safely to SPECIAL_USE so service stays alive instead of crashing
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+            }
+            false
         }
     }
 
@@ -216,6 +278,19 @@ class FloatingTranslatorService : Service() {
     private fun dp(v: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
+    private fun getRealScreenMetrics(): Triple<Int, Int, Int> {
+        val dpi = resources.displayMetrics.densityDpi.coerceAtLeast(160)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            Triple(bounds.width().coerceAtLeast(320), bounds.height().coerceAtLeast(320), dpi)
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(dm)
+            Triple(dm.widthPixels.coerceAtLeast(320), dm.heightPixels.coerceAtLeast(320), dm.densityDpi.coerceAtLeast(160))
+        }
+    }
+
     private fun setupFloatingLyricsOverlay() {
         if (!Settings.canDrawOverlays(this)) {
             AppStateBus.setStatus("请先授予全局悬浮窗权限")
@@ -257,7 +332,11 @@ class FloatingTranslatorService : Service() {
         barRow.addView(makeActionChip("框选") { showRegionPicker("mark_region") })
         barRow.addView(makeActionChip("盯屏") { toggleLiveScreen() })
         barRow.addView(makeActionChip("截屏") {
-            if (mediaProjection == null) requestProjectionViaActivity("snip") else showRegionPicker("snip")
+            if (mediaProjection == null || virtualDisplay == null) {
+                requestProjectionViaActivity("snip")
+            } else {
+                showRegionPicker("snip")
+            }
         })
         barRow.addView(makeActionChip("听译") { toggleAudio() })
         barRow.addView(makeActionChip("复制") {
@@ -301,7 +380,7 @@ class FloatingTranslatorService : Service() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        val dm = resources.displayMetrics
+        val (sw, sh, _) = getRealScreenMetrics()
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -315,8 +394,8 @@ class FloatingTranslatorService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (dm.widthPixels * 0.06f).toInt()
-            y = (dm.heightPixels * 0.72f).toInt()
+            x = (sw * 0.05f).toInt()
+            y = (sh * 0.62f).toInt()
         }
 
         // Drag to move + tap to toggle mini-toolbar
@@ -490,7 +569,7 @@ class FloatingTranslatorService : Service() {
         unlockBadgeView = null
     }
 
-    // --- MediaProjection Screen Capture & Snip OCR ---
+    // --- MediaProjection Screen Capture & Snip OCR (Android 14/15/16 Safe Single-VirtualDisplay) ---
     private fun requestProjectionViaActivity(followUp: String) {
         val actIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -499,87 +578,205 @@ class FloatingTranslatorService : Service() {
         startActivity(actIntent)
     }
 
-    private fun initMediaProjection(resultCode: Int, data: Intent, followUp: String) {
-        startSafeForeground(includeMediaProjection = true, includeMicrophone = false)
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection?.stop()
-        val proj = mpm.getMediaProjection(resultCode, data) ?: return
-        proj.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                stopLiveScreenCapture()
-                mediaProjection = null
-            }
-        }, null)
-        mediaProjection = proj
-        ensureVirtualDisplay()
+    private fun requestAudioPermViaActivity() {
+        val actIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("request_audio_permission", true)
+        }
+        startActivity(actIntent)
+    }
 
-        when (followUp) {
-            "snip" -> showRegionPicker("snip")
-            "internal_audio" -> startAudioInternalMode()
-            else -> startLiveScreenLoop()
+    private fun releaseProjectionResources() {
+        stopLiveScreenCapture(updateStatus = false)
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching {
+            imageReader?.setOnImageAvailableListener(null, null)
+            imageReader?.close()
+        }
+        imageReader = null
+        vdWidth = 0
+        vdHeight = 0
+        vdDpi = 0
+        synchronized(frameLock) {
+            latestFrameBitmap?.recycle()
+            latestFrameBitmap = null
+        }
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+    }
+
+    private fun initMediaProjection(resultCode: Int, data: Intent, followUp: String) {
+        try {
+            releaseProjectionResources()
+            val needMic = followUp == "internal_audio"
+            val fgOk = startSafeForeground(includeMediaProjection = true, includeMicrophone = needMic)
+            if (!fgOk) {
+                AppStateBus.setStatus("录屏权限初始化失败，请重试")
+                Toast.makeText(this, "无法启动录屏前台服务，请重新点击开始翻译授权", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val proj = mpm.getMediaProjection(resultCode, data)
+            if (proj == null) {
+                AppStateBus.setStatus("获取屏幕捕获授权失败")
+                Toast.makeText(this, "屏幕捕获授权失效，请重新尝试", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            proj.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    serviceScope.launch {
+                        stopLiveScreenCapture(updateStatus = true)
+                        if (AppStateBus.engineConfig.value.audioSource == "internal" && AppStateBus.liveAudioActive.value) {
+                            audioEngine.stopAll()
+                            AppStateBus.setLiveAudioActive(false)
+                        }
+                        runCatching { virtualDisplay?.release() }
+                        virtualDisplay = null
+                        runCatching {
+                            imageReader?.setOnImageAvailableListener(null, null)
+                            imageReader?.close()
+                        }
+                        imageReader = null
+                        synchronized(frameLock) {
+                            latestFrameBitmap?.recycle()
+                            latestFrameBitmap = null
+                        }
+                        mediaProjection = null
+                        startSafeForeground(includeMediaProjection = false, includeMicrophone = AppStateBus.liveAudioActive.value)
+                    }
+                }
+            }, captureHandler)
+
+            mediaProjection = proj
+            // Create VirtualDisplay STRICTLY ONCE for this MediaProjection instance!
+            createSingleVirtualDisplay(proj)
+
+            when (followUp) {
+                "snip" -> showRegionPicker("snip")
+                "internal_audio" -> startAudioInternalMode()
+                else -> startLiveScreenLoop()
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "initMediaProjection failed", t)
+            releaseProjectionResources()
+            AppStateBus.setStatus("屏幕捕获启动失败：${t.localizedMessage ?: "请重新授权"}")
+            Toast.makeText(this, "屏幕捕获启动失败，请重新点击授权", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun ensureVirtualDisplay() {
-        val proj = mediaProjection ?: return
-        virtualDisplay?.release()
-        imageReader?.close()
-
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels
-        val h = dm.heightPixels
+    private fun attachImageReader(w: Int, h: Int): ImageReader {
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        val vd = proj.createVirtualDisplay(
-            "AniLingoScreenCap",
-            w,
-            h,
-            dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            null
-        )
-        imageReader = reader
-        virtualDisplay = vd
+        reader.setOnImageAvailableListener({ r -> onImageFrameAvailable(r) }, captureHandler)
+        return reader
     }
 
-    private fun grabCroppedScreenBitmap(normRect: RectF): Bitmap? {
-        val reader = imageReader ?: return null
-        val image = reader.acquireLatestImage() ?: return null
-        return try {
+    private fun onImageFrameAvailable(reader: ImageReader) {
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        try {
             val plane = image.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
+            val imgW = image.width
+            val imgH = image.height
+            if (imgW <= 0 || imgH <= 0 || pixelStride <= 0) return
 
-            val fullBmp = Bitmap.createBitmap(
-                image.width + rowPadding / pixelStride,
-                image.height,
-                Bitmap.Config.ARGB_8888
-            )
-            fullBmp.copyPixelsFromBuffer(buffer)
-
-            val left = (normRect.left * image.width).toInt().coerceIn(0, image.width - 20)
-            val top = (normRect.top * image.height).toInt().coerceIn(0, image.height - 20)
-            val right = (normRect.right * image.width).toInt().coerceIn(left + 16, image.width)
-            val bottom = (normRect.bottom * image.height).toInt().coerceIn(top + 16, image.height)
-
-            val cropped = Bitmap.createBitmap(fullBmp, left, top, right - left, bottom - top)
-            fullBmp.recycle()
-            cropped
-        } catch (_: Throwable) {
-            null
+            val rowPadding = rowStride - pixelStride * imgW
+            val paddedW = imgW + rowPadding / pixelStride
+            val rawBmp = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
+            rawBmp.copyPixelsFromBuffer(buffer)
+            val cleanBmp = if (paddedW != imgW) {
+                val trimmed = Bitmap.createBitmap(rawBmp, 0, 0, imgW, imgH)
+                rawBmp.recycle()
+                trimmed
+            } else {
+                rawBmp
+            }
+            synchronized(frameLock) {
+                latestFrameBitmap?.recycle()
+                latestFrameBitmap = cleanBmp
+                latestFrameSeq++
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "onImageFrameAvailable error", t)
         } finally {
-            image.close()
+            runCatching { image.close() }
+        }
+    }
+
+    private fun createSingleVirtualDisplay(proj: MediaProjection) {
+        val (w, h, dpi) = getRealScreenMetrics()
+        val reader = attachImageReader(w, h)
+        val vd = proj.createVirtualDisplay(
+            "AniLingoScreenCap",
+            w,
+            h,
+            dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            captureHandler
+        )
+        imageReader = reader
+        virtualDisplay = vd
+        vdWidth = w
+        vdHeight = h
+        vdDpi = dpi
+    }
+
+    /**
+     * Safely updates VirtualDisplay geometry after portrait/landscape rotation using resize() + setSurface().
+     * NEVER calls MediaProjection#createVirtualDisplay a second time (Android 14/15/16 requirement).
+     */
+    private fun syncVirtualDisplayOrientationIfNeeded() {
+        val vd = virtualDisplay ?: return
+        val (w, h, dpi) = getRealScreenMetrics()
+        if (w == vdWidth && h == vdHeight && dpi == vdDpi) return
+        try {
+            val oldReader = imageReader
+            val newReader = attachImageReader(w, h)
+            vd.resize(w, h, dpi)
+            vd.setSurface(newReader.surface)
+            imageReader = newReader
+            vdWidth = w
+            vdHeight = h
+            vdDpi = dpi
+            runCatching {
+                oldReader?.setOnImageAvailableListener(null, null)
+                oldReader?.close()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "syncVirtualDisplayOrientationIfNeeded failed", t)
+        }
+    }
+
+    private fun grabCroppedScreenBitmap(normRect: RectF): Bitmap? {
+        synchronized(frameLock) {
+            val src = latestFrameBitmap ?: return null
+            if (src.isRecycled || src.width < 24 || src.height < 24) return null
+            val left = (normRect.left * src.width).toInt().coerceIn(0, src.width - 20)
+            val top = (normRect.top * src.height).toInt().coerceIn(0, src.height - 20)
+            val right = (normRect.right * src.width).toInt().coerceIn(left + 16, src.width)
+            val bottom = (normRect.bottom * src.height).toInt().coerceIn(top + 16, src.height)
+            return runCatching {
+                Bitmap.createBitmap(src, left, top, right - left, bottom - top)
+            }.getOrNull()
         }
     }
 
     private fun toggleLiveScreen() {
         if (AppStateBus.liveScreenActive.value) {
-            stopLiveScreenCapture()
+            stopLiveScreenCapture(updateStatus = true)
         } else {
-            if (mediaProjection == null) {
+            if (mediaProjection == null || virtualDisplay == null) {
                 requestProjectionViaActivity("live_screen")
             } else {
                 startLiveScreenLoop()
@@ -588,40 +785,57 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun startLiveScreenLoop() {
+        if (mediaProjection == null || virtualDisplay == null) {
+            requestProjectionViaActivity("live_screen")
+            return
+        }
         screenLoopJob?.cancel()
         ocrEngine.resetDedup()
-        ensureVirtualDisplay()
+        syncVirtualDisplayOrientationIfNeeded()
         AppStateBus.setLiveScreenActive(true)
         AppStateBus.setStatus("正在实时监控屏幕字幕区域")
         toolbarScroll?.visibility = View.GONE
+        Toast.makeText(this, "实时屏幕翻译已开启，切换到视频或漫画画面即可翻译", Toast.LENGTH_SHORT).show()
 
         screenLoopJob = serviceScope.launch {
             while (isActive && AppStateBus.liveScreenActive.value) {
+                if (mediaProjection == null || virtualDisplay == null) {
+                    stopLiveScreenCapture(updateStatus = true)
+                    break
+                }
+                syncVirtualDisplayOrientationIfNeeded()
                 val interval = AppStateBus.engineConfig.value.pollIntervalMs.coerceIn(350L, 2500L)
                 val norm = AppStateBus.captureRegionNorm.value
                 val crop = withContext(Dispatchers.Default) { grabCroppedScreenBitmap(norm) }
                 if (crop != null) {
-                    val changed = ocrEngine.hasFrameChanged(crop)
-                    if (changed) {
-                        val lang = AppStateBus.engineConfig.value.sourceLang
-                        val raw = ocrEngine.recognizeBitmap(crop, lang)
-                        if (raw.isNotBlank() && ocrEngine.isDistinctNewSubtitle(raw, AppStateBus.currentTranslated.value)) {
-                            val trans = MobileTranslator.translate(raw)
-                            AppStateBus.publishSubtitle("screen", raw, trans)
+                    try {
+                        val changed = ocrEngine.hasFrameChanged(crop)
+                        if (changed) {
+                            val lang = AppStateBus.engineConfig.value.sourceLang
+                            val raw = ocrEngine.recognizeBitmap(crop, lang)
+                            if (raw.isNotBlank() && ocrEngine.isDistinctNewSubtitle(raw, AppStateBus.currentTranslated.value)) {
+                                val trans = MobileTranslator.translate(raw)
+                                AppStateBus.publishSubtitle("screen", raw, trans)
+                            }
                         }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "live screen OCR/translate tick failed", t)
+                    } finally {
+                        if (!crop.isRecycled) crop.recycle()
                     }
-                    crop.recycle()
                 }
                 delay(interval)
             }
         }
     }
 
-    private fun stopLiveScreenCapture() {
+    private fun stopLiveScreenCapture(updateStatus: Boolean = true) {
         screenLoopJob?.cancel()
         screenLoopJob = null
         AppStateBus.setLiveScreenActive(false)
-        AppStateBus.setStatus("已停止屏幕实时盯屏")
+        if (updateStatus) {
+            AppStateBus.setStatus("已停止屏幕实时盯屏")
+        }
     }
 
     private fun showRegionPicker(mode: String) {
@@ -635,7 +849,7 @@ class FloatingTranslatorService : Service() {
                 if (mode == "mark_region") {
                     AppStateBus.updateCaptureRegion(this, normRect)
                     Toast.makeText(this, "已保存实时字幕区域", Toast.LENGTH_SHORT).show()
-                    if (mediaProjection != null && !AppStateBus.liveScreenActive.value) {
+                    if (mediaProjection != null && virtualDisplay != null && !AppStateBus.liveScreenActive.value) {
                         startLiveScreenLoop()
                     }
                 } else {
@@ -666,27 +880,41 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun performOneShotSnipTranslate(normRect: RectF) {
+        if (mediaProjection == null || virtualDisplay == null) {
+            requestProjectionViaActivity("snip")
+            return
+        }
         serviceScope.launch {
-            // Briefly hide floating lyrics for 90ms so single-shot snip captures pure underlying anime frame
-            rootContainer?.alpha = 0f
-            delay(100L)
-            ensureVirtualDisplay()
-            delay(80L)
+            syncVirtualDisplayOrientationIfNeeded()
+            // Hide overlay and wait briefly for RegionPickerOverlayView + subtitle to clear from SurfaceFlinger
+            rootContainer?.visibility = View.INVISIBLE
+            delay(90L)
+            val seqBefore = latestFrameSeq
+            var waited = 0L
+            while (waited < 260L && (latestFrameSeq == seqBefore || latestFrameBitmap == null)) {
+                delay(35L)
+                waited += 35L
+            }
             val crop = withContext(Dispatchers.Default) { grabCroppedScreenBitmap(normRect) }
-            rootContainer?.alpha = 1f
+            rootContainer?.visibility = View.VISIBLE
 
             if (crop == null) {
-                Toast.makeText(this@FloatingTranslatorService, "截屏读取失败，请重试", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@FloatingTranslatorService, "画面尚未就绪，请稍等半秒后重试", Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            val orig = ocrEngine.recognizeBitmap(crop, AppStateBus.engineConfig.value.sourceLang)
-            crop.recycle()
+            val orig = try {
+                ocrEngine.recognizeBitmap(crop, AppStateBus.engineConfig.value.sourceLang)
+            } finally {
+                if (!crop.isRecycled) crop.recycle()
+            }
             if (orig.isBlank()) {
-                Toast.makeText(this@FloatingTranslatorService, "选区内未检测到外语文字", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@FloatingTranslatorService, "选区内未检测到可识别文字", Toast.LENGTH_SHORT).show()
                 return@launch
             }
+            AppStateBus.setStatus("正在翻译：${orig.take(16)}")
             val trans = MobileTranslator.translate(orig, forceRefresh = true)
             AppStateBus.publishSubtitle("snip", orig, trans)
+            AppStateBus.setStatus("截屏翻译完成")
         }
     }
 
@@ -696,24 +924,52 @@ class FloatingTranslatorService : Service() {
             audioEngine.stopAll()
             AppStateBus.setLiveAudioActive(false)
             AppStateBus.setStatus("已停止声音实时听译")
-        } else {
-            val mode = AppStateBus.engineConfig.value.audioSource
-            if (mode == "internal") {
-                if (mediaProjection == null) {
-                    requestProjectionViaActivity("internal_audio")
-                } else {
-                    startAudioInternalMode()
-                }
-            } else {
-                startSafeForeground(includeMediaProjection = mediaProjection != null, includeMicrophone = true)
-                AppStateBus.setLiveAudioActive(true)
-                audioEngine.startMicrophoneRecognition()
+            startSafeForeground(includeMediaProjection = mediaProjection != null, includeMicrophone = false)
+            return
+        }
+
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            requestAudioPermViaActivity()
+            return
+        }
+
+        val mode = AppStateBus.engineConfig.value.audioSource
+        if (mode == "internal") {
+            val cfg = AppStateBus.engineConfig.value
+            if (cfg.pcLanUrl.isBlank() && (cfg.whisperCloudBase.isBlank() || cfg.whisperCloudKey.isBlank())) {
+                Toast.makeText(
+                    this,
+                    "手机系统内录需先在「偏好设置」填写电脑端局域网地址，或切回「麦克风说话」模式",
+                    Toast.LENGTH_LONG
+                ).show()
             }
+            if (mediaProjection == null) {
+                requestProjectionViaActivity("internal_audio")
+            } else {
+                startAudioInternalMode()
+            }
+        } else {
+            val fgOk = startSafeForeground(includeMediaProjection = mediaProjection != null, includeMicrophone = true)
+            if (!fgOk) {
+                Toast.makeText(this, "请先授予麦克风录音权限后再开启声音听译", Toast.LENGTH_LONG).show()
+                requestAudioPermViaActivity()
+                return
+            }
+            AppStateBus.setLiveAudioActive(true)
+            audioEngine.startMicrophoneRecognition()
         }
     }
 
     private fun startAudioInternalMode() {
-        startSafeForeground(includeMediaProjection = true, includeMicrophone = true)
+        val fgOk = startSafeForeground(includeMediaProjection = true, includeMicrophone = true)
+        if (!fgOk) {
+            Toast.makeText(this, "内录权限未就绪，请先授予录音和录屏权限", Toast.LENGTH_LONG).show()
+            return
+        }
         AppStateBus.setLiveAudioActive(true)
         audioEngine.startInternalAudioCapture(mediaProjection)
     }
@@ -827,15 +1083,15 @@ class FloatingTranslatorService : Service() {
     }
 
     override fun onDestroy() {
-        stopLiveScreenCapture()
         audioEngine.stopAll()
         removeRegionPicker()
         closeFloatingEditDialog()
         removeEdgeUnlockBadge()
         rootContainer?.let { runCatching { windowManager.removeView(it) } }
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
+        releaseProjectionResources()
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
         AppStateBus.setOverlayRunning(false)
         AppStateBus.setLiveAudioActive(false)
         serviceScope.cancel()

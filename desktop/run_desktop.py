@@ -18,7 +18,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = io.StringIO()
 
-BUILTIN_VERSION = "1.5.0"
+BUILTIN_VERSION = "1.5.1"
 BUILTIN_BASE_VERSION = "1.5.0"
 os.environ.setdefault("QINGYI_BASE_VERSION", BUILTIN_BASE_VERSION)
 

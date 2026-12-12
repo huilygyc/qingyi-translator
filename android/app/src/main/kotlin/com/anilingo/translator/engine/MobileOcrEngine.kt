@@ -1,6 +1,9 @@
 package com.anilingo.translator.engine
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
@@ -71,9 +74,23 @@ class MobileOcrEngine {
                 "en" -> latinRecognizer
                 else -> jpRecognizer // Japanese recognizer natively recognizes BOTH Japanese + English/Latin!
             }
-            val image = InputImage.fromBitmap(bitmap, 0)
+            // ML Kit rejects bitmaps smaller than 32x32 px; safely pad small single-line strips to >= 64x64
+            val paddedBmp: Bitmap? = if (bitmap.width < 48 || bitmap.height < 48) {
+                val tw = max(64, bitmap.width + 16)
+                val th = max(64, bitmap.height + 16)
+                Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).also { out ->
+                    val c = Canvas(out)
+                    c.drawColor(Color.BLACK)
+                    c.drawBitmap(bitmap, (tw - bitmap.width) / 2f, (th - bitmap.height) / 2f, null)
+                }
+            } else {
+                null
+            }
+            val targetBmp = paddedBmp ?: bitmap
+            val image = InputImage.fromBitmap(targetBmp, 0)
             recognizer.process(image)
                 .addOnSuccessListener { visionText ->
+                    paddedBmp?.recycle()
                     val lines = visionText.textBlocks
                         .sortedBy { it.boundingBox?.top ?: 0 }
                         .flatMap { it.lines }
@@ -82,7 +99,9 @@ class MobileOcrEngine {
                     val merged = lines.joinToString(" ").trim()
                     if (cont.isActive) cont.resume(merged)
                 }
-                .addOnFailureListener {
+                .addOnFailureListener { err ->
+                    paddedBmp?.recycle()
+                    Log.w("MobileOcrEngine", "ML Kit OCR failed: ${err.message}")
                     if (cont.isActive) cont.resume("")
                 }
         }
@@ -90,7 +109,10 @@ class MobileOcrEngine {
     fun isDistinctNewSubtitle(text: String, currentDisplayedTranslation: String): Boolean {
         val clean = text.trim()
         if (clean.isEmpty()) return false
-        // Guard against accidental self-capture if translated Chinese text overlaps
+        // Guard against self-capturing our own floating placeholder or currently displayed Chinese translation
+        if (clean.contains("悬浮字幕已就绪") || clean.contains("轻触可展开控制条")) {
+            return false
+        }
         if (currentDisplayedTranslation.isNotBlank() && clean.contains(currentDisplayedTranslation.take(6))) {
             return false
         }

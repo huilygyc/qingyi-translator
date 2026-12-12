@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -24,14 +25,24 @@ import com.anilingo.translator.ui.theme.AniLingoTheme
 class MainActivity : ComponentActivity() {
 
     private var pendingFollowUpAction: String = "live_screen"
+    private var pendingAfterOverlayAction: String? = null
 
     private val overlayPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
         if (Settings.canDrawOverlays(this)) {
             startFloatingService(FloatingTranslatorService.ACTION_START_OVERLAY)
+            val next = pendingAfterOverlayAction
+            pendingAfterOverlayAction = null
+            when (next) {
+                "pick_region" -> startFloatingService(FloatingTranslatorService.ACTION_START_REGION_PICKER)
+                "live_screen" -> requestScreenProjection("live_screen")
+                "snip" -> requestScreenProjection("snip")
+                "audio" -> checkAudioPermAndStart()
+            }
         } else {
-            Toast.makeText(this, "需要授予悬浮窗权限才能显示桌面歌词字幕", Toast.LENGTH_LONG).show()
+            pendingAfterOverlayAction = null
+            Toast.makeText(this, "需要授予悬浮窗权限才能显示悬浮字幕", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -48,7 +59,8 @@ class MainActivity : ComponentActivity() {
             ContextCompat.startForegroundService(this, svcIntent)
             moveTaskToBack(true)
         } else {
-            Toast.makeText(this, "未授予屏幕捕获权限", Toast.LENGTH_SHORT).show()
+            AppStateBus.setStatus("未授予屏幕捕获权限")
+            Toast.makeText(this, "未授予屏幕捕获权限，无法抓取屏幕文字", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -59,10 +71,11 @@ class MainActivity : ComponentActivity() {
             if (AppStateBus.engineConfig.value.audioSource == "internal") {
                 requestScreenProjection("internal_audio")
             } else {
-                ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO)
+                ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO, "audio")
             }
         } else {
-            Toast.makeText(this, "需要麦克风/录音权限才能进行声音实时翻译", Toast.LENGTH_SHORT).show()
+            AppStateBus.setStatus("未授予录音权限")
+            Toast.makeText(this, "需要授予麦克风/录音权限才能进行声音实时翻译", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -79,7 +92,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        handleIncomingProjectionIntent(intent)
+        handleIncomingServiceRequest(intent)
 
         setContent {
             AniLingoTheme {
@@ -92,15 +105,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         } else {
-                            ensureOverlayPermissionAndStart()
+                            ensureOverlayPermissionAndStart(null)
                         }
                     },
                     onPickRegion = {
-                        ensureOverlayThenSend(FloatingTranslatorService.ACTION_START_REGION_PICKER)
+                        ensureOverlayThenSend(FloatingTranslatorService.ACTION_START_REGION_PICKER, "pick_region")
                     },
                     onToggleLiveScreen = {
                         if (AppStateBus.liveScreenActive.value) {
-                            ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_LIVE_SCREEN)
+                            ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_LIVE_SCREEN, "live_screen")
                         } else {
                             requestScreenProjection("live_screen")
                         }
@@ -110,7 +123,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleAudio = {
                         if (AppStateBus.liveAudioActive.value) {
-                            ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO)
+                            ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO, "audio")
                         } else {
                             checkAudioPermAndStart()
                         }
@@ -122,19 +135,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIncomingProjectionIntent(intent)
+        handleIncomingServiceRequest(intent)
     }
 
-    private fun handleIncomingProjectionIntent(intent: Intent?) {
-        val req = intent?.getStringExtra("request_projection")
-        if (!req.isNullOrBlank()) {
+    private fun handleIncomingServiceRequest(intent: Intent?) {
+        if (intent == null) return
+        val reqProj = intent.getStringExtra("request_projection")
+        if (!reqProj.isNullOrBlank()) {
             intent.removeExtra("request_projection")
-            requestScreenProjection(req)
+            requestScreenProjection(reqProj)
+            return
+        }
+        if (intent.getBooleanExtra("request_audio_permission", false)) {
+            intent.removeExtra("request_audio_permission")
+            checkAudioPermAndStart()
         }
     }
 
-    private fun ensureOverlayPermissionAndStart(): Boolean {
+    private fun ensureOverlayPermissionAndStart(afterAction: String?): Boolean {
         if (!Settings.canDrawOverlays(this)) {
+            pendingAfterOverlayAction = afterAction
+            Toast.makeText(this, "请先开启“轻译”的悬浮窗权限", Toast.LENGTH_LONG).show()
             val uri = Uri.parse("package:$packageName")
             overlayPermLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, uri))
             return false
@@ -143,9 +164,9 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
-    private fun ensureOverlayThenSend(svcAction: String) {
+    private fun ensureOverlayThenSend(svcAction: String, afterAction: String?) {
         if (!Settings.canDrawOverlays(this)) {
-            ensureOverlayPermissionAndStart()
+            ensureOverlayPermissionAndStart(afterAction)
             return
         }
         startFloatingService(svcAction)
@@ -160,7 +181,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestScreenProjection(followUp: String) {
         if (!Settings.canDrawOverlays(this)) {
-            ensureOverlayPermissionAndStart()
+            ensureOverlayPermissionAndStart(if (followUp == "internal_audio") "audio" else followUp)
             return
         }
         if (followUp == "internal_audio" &&
@@ -174,12 +195,18 @@ class MainActivity : ComponentActivity() {
             startFloatingService(FloatingTranslatorService.ACTION_START_OVERLAY)
         }
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Default to entire screen on Android 14+ so users can translate across any video/manga app directly
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        mediaProjectionLauncher.launch(captureIntent)
     }
 
     private fun checkAudioPermAndStart() {
         if (!Settings.canDrawOverlays(this)) {
-            ensureOverlayPermissionAndStart()
+            ensureOverlayPermissionAndStart("audio")
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -188,7 +215,7 @@ class MainActivity : ComponentActivity() {
             if (AppStateBus.engineConfig.value.audioSource == "internal") {
                 requestScreenProjection("internal_audio")
             } else {
-                ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO)
+                ensureOverlayThenSend(FloatingTranslatorService.ACTION_TOGGLE_AUDIO, "audio")
             }
         } else {
             audioPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))

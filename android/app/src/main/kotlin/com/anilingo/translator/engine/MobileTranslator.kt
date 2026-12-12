@@ -5,8 +5,9 @@ import android.text.Html
 import android.util.LruCache
 import com.anilingo.translator.model.AppStateBus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -17,6 +18,7 @@ import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-Latency Concurrent-Racing Translator for Android:
@@ -28,6 +30,10 @@ import java.net.URLEncoder
 object MobileTranslator {
     private val cache = LruCache<String, String>(400)
     private val recentDialogue = ArrayDeque<Pair<String, String>>()
+    // Detached IO scope so winner returns IMMEDIATELY without waiting for blocked/hanging HttpURLConnection losers!
+    private val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var googleCooldownUntilMs: Long = 0L
 
     fun clearCache() {
         cache.evictAll()
@@ -147,63 +153,108 @@ object MobileTranslator {
         return out.trim()
     }
 
-    private suspend fun raceStaggered(
+    internal suspend fun raceStaggered(
         primary: List<() -> String>,
         hedge: List<() -> String>,
         hedgeDelayMs: Long = 400L,
-    ): String = coroutineScope {
+        timeoutMs: Long = 5500L,
+    ): String {
         val winner = CompletableDeferred<String>()
-        val allJobs = mutableListOf<kotlinx.coroutines.Job>()
+        val primaryAllFailed = CompletableDeferred<Unit>()
+        val primaryRemaining = AtomicInteger(primary.size)
+        val totalRemaining = AtomicInteger(primary.size + hedge.size)
+
+        if (primary.isEmpty() && hedge.isEmpty()) return ""
+        if (primary.isEmpty()) primaryAllFailed.complete(Unit)
 
         primary.forEach { fn ->
-            allJobs += launch(Dispatchers.IO) {
+            raceScope.launch {
                 val res = runCatching { fn() }.getOrDefault("")
-                if (res.isNotBlank()) winner.complete(res)
+                if (res.isNotBlank()) {
+                    winner.complete(res)
+                } else {
+                    if (primaryRemaining.decrementAndGet() == 0) {
+                        primaryAllFailed.complete(Unit)
+                    }
+                    if (totalRemaining.decrementAndGet() == 0) {
+                        winner.complete("")
+                    }
+                }
             }
         }
 
-        val hedgeLauncher = launch(Dispatchers.IO) {
-            if (hedge.isNotEmpty()) {
-                delay(hedgeDelayMs)
+        val hedgeJob = if (hedge.isNotEmpty()) {
+            raceScope.launch {
+                withTimeoutOrNull(hedgeDelayMs) { primaryAllFailed.await() }
                 if (!winner.isCompleted) {
-                    val hedgeJobs = hedge.map { fn ->
-                        launch(Dispatchers.IO) {
+                    hedge.forEach { fn ->
+                        raceScope.launch {
                             val res = runCatching { fn() }.getOrDefault("")
-                            if (res.isNotBlank()) winner.complete(res)
+                            if (res.isNotBlank()) {
+                                winner.complete(res)
+                            } else if (totalRemaining.decrementAndGet() == 0) {
+                                winner.complete("")
+                            }
                         }
                     }
-                    allJobs.forEach { it.join() }
-                    hedgeJobs.forEach { it.join() }
                 }
-            } else {
-                allJobs.forEach { it.join() }
             }
-            if (!winner.isCompleted) winner.complete("")
+        } else {
+            null
         }
 
-        val result = withTimeoutOrNull(3200L) { winner.await() } ?: ""
-        hedgeLauncher.cancel()
-        allJobs.forEach { it.cancel() }
-        result
+        val result = withTimeoutOrNull(timeoutMs) { winner.await() } ?: ""
+        hedgeJob?.cancel()
+        return result
+    }
+
+    private fun resolveEffectiveSourceLang(configuredSl: String, text: String): String {
+        val guessed = guessLang(text)
+        if (configuredSl == "auto" || configuredSl.isBlank()) return guessed
+        // Auto-correct obvious script mismatch (e.g. user left mode on 'ja' while translating pure English text)
+        val hasKana = Regex("[\\u3040-\\u30FF]").containsMatchIn(text)
+        val hasHangul = Regex("[\\uAC00-\\uD7AF]").containsMatchIn(text)
+        val hasCjk = Regex("[\\u4E00-\\u9FFF]").containsMatchIn(text)
+        val hasLatin = Regex("[A-Za-z]{2,}").containsMatchIn(text)
+        if (configuredSl == "ja" && hasLatin && !hasKana && !hasCjk) return "en"
+        if (configuredSl == "en" && (hasKana || hasHangul)) return guessed
+        if (configuredSl == "ko" && !hasHangul && (hasKana || hasLatin)) return guessed
+        return configuredSl
     }
 
     private suspend fun translateViaFreeRacing(text: String, glossary: Map<String, String>, mode: String): String {
         val cfg = AppStateBus.engineConfig.value
         val (prepared, placeholders) = preApplyGlossary(text, glossary)
-        val sl = if (cfg.sourceLang == "auto") "auto" else cfg.sourceLang
+        val effectiveSl = resolveEffectiveSourceLang(cfg.sourceLang, text)
+        val googleSl = if (cfg.sourceLang == "auto") "auto" else effectiveSl
         val tl = cfg.targetLang
 
-        val winner = if (mode == "cn_direct") {
+        val googleAllowed = mode != "cn_direct" && System.currentTimeMillis() >= googleCooldownUntilMs
+
+        val winner = if (!googleAllowed) {
             raceStaggered(
-                primary = listOf { callYoudaoMobile(prepared, sl, tl) },
-                hedge = listOf { callMyMemory(prepared, sl, tl) },
-                hedgeDelayMs = 380L,
+                primary = listOf { callYoudaoMobile(prepared, effectiveSl, tl) },
+                hedge = listOf { callMyMemory(prepared, effectiveSl, tl) },
+                hedgeDelayMs = 350L,
             )
         } else {
             raceStaggered(
-                primary = listOf({ callGoogleChromeDict(prepared, sl, tl) }, { callYoudaoMobile(prepared, sl, tl) }),
-                hedge = listOf({ callGoogleGtx(prepared, sl, tl) }, { callMyMemory(prepared, sl, tl) }),
-                hedgeDelayMs = 400L,
+                primary = listOf(
+                    { callYoudaoMobile(prepared, effectiveSl, tl) },
+                    {
+                        val g = runCatching { callGoogleChromeDict(prepared, googleSl, tl) }.getOrDefault("")
+                        if (g.isBlank()) {
+                            // Back off Google briefly if unreachable on mainland China network
+                            googleCooldownUntilMs = System.currentTimeMillis() + 90_000L
+                        }
+                        g
+                    },
+                ),
+                hedge = listOf(
+                    { callMyMemory(prepared, effectiveSl, tl) },
+                    { callGoogleGtx(prepared, googleSl, tl) },
+                ),
+                hedgeDelayMs = 420L,
             )
         }
         return restorePlaceholders(winner.ifBlank { prepared }, placeholders)
@@ -212,62 +263,85 @@ object MobileTranslator {
     private fun callGoogleChromeDict(prepared: String, sl: String, tl: String): String {
         val q = URLEncoder.encode(prepared, "UTF-8")
         val conn = (URL("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$sl&tl=$tl&q=$q").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 2200
-            readTimeout = 2200
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
+            connectTimeout = 2500
+            readTimeout = 2500
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15)")
         }
-        val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
-        val arr = JSONArray(raw)
-        if (arr.length() > 0) {
-            val first = arr.get(0)
-            if (first is JSONArray && first.length() > 0) return first.getString(0).trim()
-            if (first is String) return first.trim()
+        return try {
+            if (conn.responseCode !in 200..299) return ""
+            val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            val arr = JSONArray(raw)
+            if (arr.length() > 0) {
+                val first = arr.get(0)
+                if (first is JSONArray && first.length() > 0) return first.getString(0).trim()
+                if (first is String) return first.trim()
+            }
+            ""
+        } finally {
+            conn.disconnect()
         }
-        return ""
     }
 
     private fun callGoogleGtx(prepared: String, sl: String, tl: String): String {
         val q = URLEncoder.encode(prepared, "UTF-8")
         val conn = (URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=$tl&dt=t&q=$q").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 2500
-            readTimeout = 2500
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
+            connectTimeout = 2800
+            readTimeout = 2800
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15)")
         }
-        val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
-        val arr = JSONArray(raw).optJSONArray(0) ?: return ""
-        val sb = StringBuilder()
-        for (i in 0 until arr.length()) {
-            arr.optJSONArray(i)?.optString(0)?.let { sb.append(it) }
+        return try {
+            if (conn.responseCode !in 200..299) return ""
+            val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            val arr = JSONArray(raw).optJSONArray(0) ?: return ""
+            val sb = StringBuilder()
+            for (i in 0 until arr.length()) {
+                arr.optJSONArray(i)?.optString(0)?.let { sb.append(it) }
+            }
+            sb.toString().trim()
+        } finally {
+            conn.disconnect()
         }
-        return sb.toString().trim()
     }
 
     private fun callYoudaoMobile(prepared: String, sl: String, tl: String): String {
         if (!tl.startsWith("zh")) return ""
-        val guessed = if (sl == "auto") guessLang(prepared) else sl
+        val cleanInput = prepared.replace("\n", " ").trim()
+        if (cleanInput.isEmpty()) return ""
+        val guessed = if (sl == "auto") guessLang(cleanInput) else sl
         val ydType = when (guessed) {
             "ja" -> "JA2ZH_CN"
             "en" -> "EN2ZH_CN"
             "ko" -> "KR2ZH_CN"
             else -> "AUTO"
         }
-        val form = "inputtext=${URLEncoder.encode(prepared, "UTF-8")}&type=$ydType"
-        val conn = (URL("https://m.youdao.com/translate").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 2800
-            readTimeout = 2800
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            setRequestProperty("Referer", "https://m.youdao.com/translate")
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
-            setRequestProperty("Connection", "close")
+        val form = "inputtext=${URLEncoder.encode(cleanInput, "UTF-8")}&type=$ydType"
+        for (endpoint in listOf("https://m.youdao.com/translate", "http://m.youdao.com/translate")) {
+            val res = runCatching {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3000
+                    readTimeout = 3200
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("Referer", endpoint)
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15)")
+                    setRequestProperty("Connection", "close")
+                }
+                try {
+                    conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
+                    if (conn.responseCode !in 200..299) return@runCatching ""
+                    val page = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+                    val m = Regex("""<ul id="translateResult">\s*<li>(.*?)</li>""", RegexOption.DOT_MATCHES_ALL).find(page)
+                    val rawVal = m?.groupValues?.getOrNull(1) ?: return@runCatching ""
+                    val plain = Html.fromHtml(rawVal, Html.FROM_HTML_MODE_LEGACY).toString().trim()
+                    if (plain.isNotBlank() && plain != cleanInput) plain else ""
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrDefault("")
+            if (res.isNotBlank()) return res
         }
-        conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
-        val page = conn.inputStream.bufferedReader().use(BufferedReader::readText)
-        val m = Regex("""<ul id="translateResult">\s*<li>(.*?)</li>""", RegexOption.DOT_MATCHES_ALL).find(page)
-        val rawVal = m?.groupValues?.getOrNull(1) ?: return ""
-        val plain = Html.fromHtml(rawVal, Html.FROM_HTML_MODE_LEGACY).toString().trim()
-        return if (plain.isNotBlank() && plain != prepared) plain else ""
+        return ""
     }
 
     private fun callMyMemory(prepared: String, sl: String, tl: String): String {
@@ -275,11 +349,19 @@ object MobileTranslator {
         val pair = URLEncoder.encode("$srcGuess|$tl", "UTF-8")
         val q = URLEncoder.encode(prepared, "UTF-8")
         val conn = (URL("https://api.mymemory.translated.net/get?q=$q&langpair=$pair").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 3500
-            readTimeout = 3500
+            connectTimeout = 4200
+            readTimeout = 4200
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15)")
         }
-        val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
-        return JSONObject(raw).optJSONObject("responseData")?.optString("translatedText", "")?.trim() ?: ""
+        return try {
+            if (conn.responseCode !in 200..299) return ""
+            val raw = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            val txt = JSONObject(raw).optJSONObject("responseData")?.optString("translatedText", "")?.trim() ?: ""
+            val upper = txt.uppercase()
+            if (txt.isBlank() || upper.contains("MYMEMORY WARNING") || upper.contains("INVALID LANGUAGE PAIR")) "" else txt
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun translateViaLlm(text: String, glossary: Map<String, String>): String {
@@ -344,6 +426,7 @@ object MobileTranslator {
     private fun guessLang(text: String): String {
         if (Regex("[\\u3040-\\u30FF]").containsMatchIn(text)) return "ja"
         if (Regex("[\\uAC00-\\uD7AF]").containsMatchIn(text)) return "ko"
+        if (Regex("[\\u4E00-\\u9FFF]").containsMatchIn(text) && !Regex("[A-Za-z]{3,}").containsMatchIn(text)) return "ja"
         return "en"
     }
 }

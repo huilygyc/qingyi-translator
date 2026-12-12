@@ -177,10 +177,14 @@ private fun DashboardTab(
     onToggleAudio: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val overlayRunning by AppStateBus.overlayRunning.collectAsState()
     val liveScreen by AppStateBus.liveScreenActive.collectAsState()
     val liveAudio by AppStateBus.liveAudioActive.collectAsState()
     val engineCfg by AppStateBus.engineConfig.collectAsState()
+    var quickInput by remember { mutableStateOf("") }
+    var quickResult by remember { mutableStateOf("") }
+    var quickBusy by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -273,6 +277,50 @@ private fun DashboardTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(if (liveAudio) "停止听译" else "开始听译", fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        CleanCard {
+            Text("快速文本翻译", color = TextMain, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text("输入或粘贴外语台词立即测试翻译线路，结果也会同步显示到悬浮字幕。", color = TextSub, fontSize = 12.5.sp)
+            OutlinedTextField(
+                value = quickInput,
+                onValueChange = { quickInput = it },
+                label = { Text("输入外语（如：フリーレン、本当に綺麗だね！）") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                enabled = !quickBusy && quickInput.isNotBlank(),
+                onClick = {
+                    val src = quickInput.trim()
+                    if (src.isEmpty()) return@Button
+                    scope.launch {
+                        quickBusy = true
+                        quickResult = "翻译中..."
+                        val trans = runCatching { MobileTranslator.translate(src, forceRefresh = true) }
+                            .getOrElse { "翻译失败：${it.message ?: "请检查网络"}" }
+                        quickResult = trans
+                        AppStateBus.publishSubtitle("text", src, trans)
+                        quickBusy = false
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                shape = RoundedCornerShape(9.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (quickBusy) "翻译中..." else "立即翻译", fontWeight = FontWeight.SemiBold)
+            }
+            if (quickResult.isNotBlank()) {
+                Text(
+                    text = quickResult,
+                    color = TextMain,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                        .padding(12.dp)
+                )
             }
         }
     }

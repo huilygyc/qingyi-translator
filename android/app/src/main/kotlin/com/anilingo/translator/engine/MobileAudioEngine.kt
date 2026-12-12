@@ -15,6 +15,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.widget.Toast
 import com.anilingo.translator.model.AppStateBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,19 +44,26 @@ class MobileAudioEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var micActive = false
+    private var consecutiveFatalErrors = 0
     private var playbackJob: Job? = null
 
     fun startMicrophoneRecognition() {
         stopAll()
         micActive = true
+        consecutiveFatalErrors = 0
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                AppStateBus.setStatus("当前系统未安装语音识别服务，可在设置配置云端或电脑局域网语音接口")
+                micActive = false
+                AppStateBus.setLiveAudioActive(false)
+                val msg = "当前手机未安装系统语音识别服务，可在「偏好设置」联动电脑端听译"
+                AppStateBus.setStatus(msg)
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 return@post
             }
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
+                        consecutiveFatalErrors = 0
                         AppStateBus.setStatus("正在聆听麦克风外语语音")
                     }
 
@@ -65,12 +73,33 @@ class MobileAudioEngine(
                     override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
-                        if (micActive) {
-                            mainHandler.postDelayed({ restartMicListening() }, 450L)
+                        if (!micActive) return
+                        val isSoftTimeout = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                        if (isSoftTimeout) {
+                            consecutiveFatalErrors = 0
+                            mainHandler.postDelayed({ restartMicListening() }, 350L)
+                            return
+                        }
+                        consecutiveFatalErrors++
+                        if (consecutiveFatalErrors >= 3) {
+                            val reason = when (error) {
+                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少录音权限"
+                                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "系统语音服务网络不可达（国内手机建议在偏好设置联动电脑端）"
+                                SpeechRecognizer.ERROR_AUDIO -> "麦克风被其他应用占用"
+                                else -> "系统语音识别服务暂不可用（错误码 $error）"
+                            }
+                            AppStateBus.setStatus(reason)
+                            Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+                            stopAll()
+                            AppStateBus.setLiveAudioActive(false)
+                        } else {
+                            mainHandler.postDelayed({ restartMicListening() }, 700L)
                         }
                     }
 
                     override fun onResults(results: Bundle?) {
+                        consecutiveFatalErrors = 0
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val best = matches?.firstOrNull()?.trim().orEmpty()
                         if (best.isNotEmpty()) {

@@ -33,6 +33,7 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -79,6 +80,7 @@ class FloatingTranslatorService : Service() {
         const val ACTION_TOGGLE_LIVE_SCREEN = "com.anilingo.action.TOGGLE_LIVE_SCREEN"
         const val ACTION_TOGGLE_AUDIO = "com.anilingo.action.TOGGLE_AUDIO"
         const val ACTION_UNLOCK_TOUCH = "com.anilingo.action.UNLOCK_TOUCH"
+        const val ACTION_RESET_POSITION = "com.anilingo.action.RESET_POSITION"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
@@ -123,6 +125,9 @@ class FloatingTranslatorService : Service() {
     private var autoHideJob: Job? = null
     private var prevClearJob: Job? = null
     private var freezeChipView: TextView? = null
+    private var liveChipView: TextView? = null
+    private var audioChipView: TextView? = null
+    private var historyBrowseIdx: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -176,6 +181,7 @@ class FloatingTranslatorService : Service() {
             ACTION_TOGGLE_LIVE_SCREEN -> toggleLiveScreen()
             ACTION_TOGGLE_AUDIO -> toggleAudio()
             ACTION_UNLOCK_TOUCH -> setClickThroughLock(false)
+            ACTION_RESET_POSITION -> resetOverlayToBottomCenter()
         }
         // START_NOT_STICKY guarantees Android never re-delivers an already-consumed MediaProjection token
         return START_NOT_STICKY
@@ -329,8 +335,12 @@ class FloatingTranslatorService : Service() {
             }
         }
 
+        barRow.addView(makeActionChip("‹") { scrubHistory(-1) })
+        barRow.addView(makeActionChip("›") { scrubHistory(1) })
         barRow.addView(makeActionChip("框选") { showRegionPicker("mark_region") })
-        barRow.addView(makeActionChip("盯屏") { toggleLiveScreen() })
+        val liveChip = makeActionChip("盯屏") { toggleLiveScreen() }
+        liveChipView = liveChip
+        barRow.addView(liveChip)
         barRow.addView(makeActionChip("截屏") {
             if (mediaProjection == null || virtualDisplay == null) {
                 requestProjectionViaActivity("snip")
@@ -338,7 +348,11 @@ class FloatingTranslatorService : Service() {
                 showRegionPicker("snip")
             }
         })
-        barRow.addView(makeActionChip("听译") { toggleAudio() })
+        val audChip = makeActionChip("听译") { toggleAudio() }
+        audioChipView = audChip
+        barRow.addView(audChip)
+        barRow.addView(makeActionChip("A-") { stepOverlayFontSize(-2f) })
+        barRow.addView(makeActionChip("A+") { stepOverlayFontSize(2f) })
         barRow.addView(makeActionChip("复制") {
             val txt = AppStateBus.currentTranslated.value
             if (txt.isNotBlank()) {
@@ -350,6 +364,7 @@ class FloatingTranslatorService : Service() {
         val fChip = makeActionChip("冻住") {
             val next = !AppStateBus.subtitleFrozen.value
             AppStateBus.setSubtitleFrozen(next)
+            if (!next) historyBrowseIdx = -1
             Toast.makeText(this, if (next) "字幕已冻住" else "已恢复实时更新", Toast.LENGTH_SHORT).show()
         }
         freezeChipView = fChip
@@ -366,6 +381,7 @@ class FloatingTranslatorService : Service() {
         val lView = LyricsCanvasView(this).apply {
             originalText = AppStateBus.currentOriginal.value
             translatedText = AppStateBus.currentTranslated.value
+            glossaryTerms = AppStateBus.glossary.value.values.toList()
             styleConfig = AppStateBus.style.value
         }
 
@@ -381,6 +397,12 @@ class FloatingTranslatorService : Service() {
         )
 
         val (sw, sh, _) = getRealScreenMetrics()
+        val savedStyle = AppStateBus.style.value
+        val defaultX = (sw * 0.05f).toInt()
+        val defaultY = (sh * 0.62f).toInt()
+        val initX = if (savedStyle.overlayX >= 0) savedStyle.overlayX.coerceIn(0, (sw - dp(120f)).coerceAtLeast(0)) else defaultX
+        val initY = if (savedStyle.overlayY >= 0) savedStyle.overlayY.coerceIn(dp(24f), (sh - dp(96f)).coerceAtLeast(dp(24f))) else defaultY
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -394,18 +416,19 @@ class FloatingTranslatorService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (sw * 0.05f).toInt()
-            y = (sh * 0.62f).toInt()
+            x = initX
+            y = initY
         }
 
-        // Drag to move + tap to toggle mini-toolbar
+        // Drag to move with magnetic horizontal center snap + tap to toggle mini-toolbar
         var downRawX = 0f
         var downRawY = 0f
         var startWinX = 0
         var startWinY = 0
         var moved = false
+        var wasSnapped = false
 
-        lView.setOnTouchListener { _, ev ->
+        lView.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
@@ -413,6 +436,7 @@ class FloatingTranslatorService : Service() {
                     startWinX = params.x
                     startWinY = params.y
                     moved = false
+                    wasSnapped = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -420,14 +444,30 @@ class FloatingTranslatorService : Service() {
                     val dy = (ev.rawY - downRawY).toInt()
                     if (abs(dx) > dp(5f) || abs(dy) > dp(5f)) moved = true
                     if (moved) {
-                        params.x = startWinX + dx
-                        params.y = startWinY + dy
+                        val (curSw, curSh, _) = getRealScreenMetrics()
+                        var nx = (startWinX + dx).coerceIn(0, (curSw - container.width).coerceAtLeast(0))
+                        val ny = (startWinY + dy).coerceIn(dp(20f), (curSh - container.height).coerceAtLeast(dp(20f)))
+                        val centerX = ((curSw - container.width) / 2).coerceAtLeast(0)
+                        val snapped = abs(nx - centerX) <= dp(14f)
+                        if (snapped) {
+                            nx = centerX
+                            if (!wasSnapped) {
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+                        wasSnapped = snapped
+                        lView.showCenterSnapGuide = snapped
+                        params.x = nx
+                        params.y = ny
                         runCatching { windowManager.updateViewLayout(container, params) }
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    lView.showCenterSnapGuide = false
+                    if (moved) {
+                        AppStateBus.saveOverlayPosition(this, params.x, params.y)
+                    } else if (ev.actionMasked == MotionEvent.ACTION_UP) {
                         barScroll.visibility = if (barScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                     }
                     true
@@ -503,6 +543,74 @@ class FloatingTranslatorService : Service() {
                 lyricsView?.styleConfig = st
             }
         }
+        serviceScope.launch {
+            AppStateBus.glossary.collectLatest { g ->
+                lyricsView?.glossaryTerms = g.values.toList()
+            }
+        }
+        serviceScope.launch {
+            AppStateBus.liveScreenActive.collectLatest { active ->
+                liveChipView?.text = if (active) "停屏" else "盯屏"
+                liveChipView?.setTextColor(Color.parseColor(if (active) "#DC2626" else "#1E293B"))
+            }
+        }
+        serviceScope.launch {
+            AppStateBus.liveAudioActive.collectLatest { active ->
+                audioChipView?.text = if (active) "停听" else "听译"
+                audioChipView?.setTextColor(Color.parseColor(if (active) "#DC2626" else "#1E293B"))
+            }
+        }
+    }
+
+    private fun stepOverlayFontSize(deltaSp: Float) {
+        val next = (AppStateBus.style.value.baseFontSp + deltaSp).coerceIn(14f, 36f)
+        AppStateBus.updateStyle(this) { it.copy(baseFontSp = next) }
+        Toast.makeText(this, "字号 ${next.toInt()} sp", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun scrubHistory(step: Int) {
+        val ring = AppStateBus.history.value.takeLast(25)
+        if (ring.isEmpty()) {
+            Toast.makeText(this, "暂无历史台词可回看", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val nextIdx = if (historyBrowseIdx < 0) {
+            if (step > 0) return
+            (ring.size - 2).coerceAtLeast(0)
+        } else {
+            historyBrowseIdx + step
+        }
+        if (nextIdx >= ring.size) {
+            historyBrowseIdx = -1
+            val latest = ring.last()
+            lyricsView?.originalText = latest.original
+            lyricsView?.translatedText = latest.translated
+            Toast.makeText(this, "已回到最新台词", Toast.LENGTH_SHORT).show()
+            return
+        }
+        historyBrowseIdx = nextIdx.coerceAtLeast(0)
+        val rec = ring[historyBrowseIdx]
+        lyricsView?.let { lv ->
+            lv.originalText = rec.original
+            lv.translatedText = rec.translated
+            lv.animate().cancel()
+            lv.alpha = 1f
+        }
+        autoHideJob?.cancel()
+        Toast.makeText(this, "回看历史 ${historyBrowseIdx + 1} / ${ring.size}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun resetOverlayToBottomCenter() {
+        val container = rootContainer ?: return
+        val params = overlayParams ?: return
+        val (sw, sh, _) = getRealScreenMetrics()
+        val targetW = if (container.width > 0) container.width else (sw * 0.90f).toInt()
+        val targetH = if (container.height > 0) container.height else dp(120f)
+        params.x = ((sw - targetW) / 2).coerceAtLeast(0)
+        params.y = (sh - targetH - dp(68f)).coerceAtLeast(dp(40f))
+        runCatching { windowManager.updateViewLayout(container, params) }
+        AppStateBus.saveOverlayPosition(this, params.x, params.y)
+        Toast.makeText(this, "悬浮字幕已复位到底部居中", Toast.LENGTH_SHORT).show()
     }
 
     private fun setClickThroughLock(locked: Boolean) {
@@ -554,8 +662,38 @@ class FloatingTranslatorService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(4f)
+            x = dp(6f)
             y = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+        }
+        // Vertically draggable edge unlock pill so it never blocks video player controls
+        var downY = 0f
+        var startY = 0
+        var dragged = false
+        badge.setOnClickListener(null)
+        badge.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downY = ev.rawY
+                    startY = bParams.y
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (ev.rawY - downY).toInt()
+                    if (abs(dy) > dp(6f)) dragged = true
+                    if (dragged) {
+                        val (_, sh, _) = getRealScreenMetrics()
+                        bParams.y = (startY + dy).coerceIn(dp(48f), (sh - dp(96f)).coerceAtLeast(dp(48f)))
+                        runCatching { windowManager.updateViewLayout(badge, bParams) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragged) setClickThroughLock(false)
+                    true
+                }
+                else -> false
+            }
         }
         runCatching {
             windowManager.addView(badge, bParams)

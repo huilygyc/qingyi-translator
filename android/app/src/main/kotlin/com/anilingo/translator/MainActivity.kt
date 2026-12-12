@@ -127,7 +127,21 @@ class MainActivity : ComponentActivity() {
                         } else {
                             checkAudioPermAndStart()
                         }
-                    }
+                    },
+                    onResetOverlayPosition = {
+                        AppStateBus.resetOverlayPosition(this)
+                        if (AppStateBus.overlayRunning.value) {
+                            startFloatingService(FloatingTranslatorService.ACTION_RESET_POSITION)
+                        } else {
+                            Toast.makeText(this, "已重置悬浮字幕默认位置", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRequestOverlayPermission = {
+                        ensureOverlayPermissionAndStart(null)
+                    },
+                    onRequestAudioPermission = {
+                        audioPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    },
                 )
             }
         }

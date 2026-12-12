@@ -6,19 +6,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 private val CleanLightColorScheme = lightColorScheme(
-    primary = Color(0xFF2563EB),
+    primary = QingYiBlue,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFEFF6FF),
-    onPrimaryContainer = Color(0xFF1D4ED8),
-    secondary = Color(0xFF475569),
+    primaryContainer = QingYiBlueSoft,
+    onPrimaryContainer = QingYiBlueDark,
+    secondary = QingYiInkBody,
     onSecondary = Color.White,
-    background = Color(0xFFF5F7FA),
-    onBackground = Color(0xFF1E293B),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF1E293B),
+    secondaryContainer = QingYiSurfaceSubtle,
+    onSecondaryContainer = QingYiInkPrimary,
+    background = QingYiCanvas,
+    onBackground = QingYiInkPrimary,
+    surface = QingYiSurface,
+    onSurface = QingYiInkPrimary,
     surfaceVariant = Color(0xFFF1F5F9),
-    onSurfaceVariant = Color(0xFF64748B),
-    outline = Color(0xFFCBD5E1),
+    onSurfaceVariant = QingYiInkMuted,
+    outline = QingYiBorderStrong,
+    outlineVariant = QingYiBorder,
 )
 
 @Composable

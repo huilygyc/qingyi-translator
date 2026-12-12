@@ -115,6 +115,30 @@ object MobileTranslator {
         AppStateBus.glossary.value.size
     }
 
+    suspend fun pingPcLan(pcLanUrl: String): Long = withContext(Dispatchers.IO) {
+        val base = pcLanUrl.trim().trimEnd('/')
+        if (base.isEmpty()) return@withContext -1L
+        val t0 = System.currentTimeMillis()
+        runCatching {
+            val conn = (URL("$base/api/ping").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2500
+                readTimeout = 2500
+                requestMethod = "GET"
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching -1L
+                val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+                if (JSONObject(body).optBoolean("ok", false)) {
+                    (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                } else {
+                    -1L
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(-1L)
+    }
+
     private fun preApplyGlossary(text: String, glossary: Map<String, String>): Pair<String, List<Pair<String, String>>> {
         var out = text
         val placeholders = mutableListOf<Pair<String, String>>()

@@ -6,7 +6,10 @@ import android.graphics.RectF
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 
 data class LyricsPreset(
     val key: String,
@@ -22,7 +25,7 @@ data class LyricsPreset(
 val MOBILE_LYRICS_PRESETS: List<LyricsPreset> = listOf(
     LyricsPreset(
         key = "clean_cinema",
-        title = "纯净电影白（默认）",
+        title = "纯净电影白",
         colorTop = Color.parseColor("#FFFFFF"),
         colorBottom = Color.parseColor("#F1F5F9"),
         origColor = Color.parseColor("#E2E8F0"),
@@ -87,6 +90,8 @@ data class MobileLyricsStyle(
     val baseFontSp: Float = 20f,
     val autoScaleFont: Boolean = true,
     val bilingual: Boolean = true,
+    val bilingualOrder: String = "trans_top", // "trans_top" | "orig_top"
+    val highlightGlossary: Boolean = true,
     val colorTop: Int = Color.parseColor("#FFFFFF"),
     val colorBottom: Int = Color.parseColor("#F1F5F9"),
     val origColor: Int = Color.parseColor("#E2E8F0"),
@@ -100,12 +105,14 @@ data class MobileLyricsStyle(
     val displayMode: String = "subtitle", // "subtitle" | "danmaku"
     val autoHideSeconds: Int = 6,
     val lockedClickThrough: Boolean = false,
+    val overlayX: Int = -1,
+    val overlayY: Int = -1,
 )
 
 data class MobileEngineConfig(
     val transEngine: String = "auto_free", // "auto_free" | "cn_direct" | "deepseek" | "pc_lan"
-    val sourceLang: String = "ja",         // "ja" | "en" | "ko" | "auto"
-    val targetLang: String = "zh-CN",
+    val sourceLang: String = "auto",       // "auto" | "ja" | "en" | "ko"
+    val targetLang: String = "zh-CN",      // "zh-CN" | "zh-TW" | "en" | "ja"
     val llmApiBase: String = "https://api.deepseek.com/v1",
     val llmApiKey: String = "",
     val llmModel: String = "deepseek-chat",
@@ -125,6 +132,7 @@ data class SubtitleRecord(
 
 object AppStateBus {
     private const val PREF_NAME = "qingyi_prefs_v2"
+    private var appContext: Context? = null
 
     private val _overlayRunning = MutableStateFlow(false)
     val overlayRunning: StateFlow<Boolean> = _overlayRunning.asStateFlow()
@@ -159,7 +167,7 @@ object AppStateBus {
     private val _engineConfig = MutableStateFlow(MobileEngineConfig())
     val engineConfig: StateFlow<MobileEngineConfig> = _engineConfig.asStateFlow()
 
-    private val _captureRegionNorm = MutableStateFlow(RectF(0.08f, 0.72f, 0.92f, 0.91f))
+    private val _captureRegionNorm = MutableStateFlow(RectF(0.06f, 0.72f, 0.94f, 0.92f))
     val captureRegionNorm: StateFlow<RectF> = _captureRegionNorm.asStateFlow()
 
     private val _glossary = MutableStateFlow(
@@ -182,6 +190,7 @@ object AppStateBus {
     private var initialized = false
 
     fun init(context: Context) {
+        appContext = context.applicationContext
         if (initialized) return
         initialized = true
         val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -190,6 +199,8 @@ object AppStateBus {
             baseFontSp = sp.getFloat("baseFontSp", 20f),
             autoScaleFont = sp.getBoolean("autoScaleFont", true),
             bilingual = sp.getBoolean("bilingual", true),
+            bilingualOrder = sp.getString("bilingualOrder", "trans_top") ?: "trans_top",
+            highlightGlossary = sp.getBoolean("highlightGlossary", true),
             colorTop = sp.getInt("colorTop", Color.parseColor("#FFFFFF")),
             colorBottom = sp.getInt("colorBottom", Color.parseColor("#F1F5F9")),
             origColor = sp.getInt("origColor", Color.parseColor("#E2E8F0")),
@@ -202,10 +213,12 @@ object AppStateBus {
             displayMode = sp.getString("displayMode", "subtitle") ?: "subtitle",
             autoHideSeconds = sp.getInt("autoHideSeconds", 6),
             lockedClickThrough = false,
+            overlayX = sp.getInt("overlayX", -1),
+            overlayY = sp.getInt("overlayY", -1),
         )
         _engineConfig.value = MobileEngineConfig(
             transEngine = sp.getString("transEngine", "auto_free") ?: "auto_free",
-            sourceLang = sp.getString("sourceLang", "ja") ?: "ja",
+            sourceLang = sp.getString("sourceLang", "auto") ?: "auto",
             targetLang = sp.getString("targetLang", "zh-CN") ?: "zh-CN",
             llmApiBase = sp.getString("llmApiBase", "https://api.deepseek.com/v1") ?: "https://api.deepseek.com/v1",
             llmApiKey = sp.getString("llmApiKey", "") ?: "",
@@ -217,10 +230,10 @@ object AppStateBus {
             pollIntervalMs = sp.getLong("pollIntervalMs", 350L),
         )
         _captureRegionNorm.value = RectF(
-            sp.getFloat("regL", 0.08f),
+            sp.getFloat("regL", 0.06f),
             sp.getFloat("regT", 0.72f),
-            sp.getFloat("regR", 0.92f),
-            sp.getFloat("regB", 0.91f),
+            sp.getFloat("regR", 0.94f),
+            sp.getFloat("regB", 0.92f),
         )
         val glossJson = sp.getString("glossaryJson", null)
         if (!glossJson.isNullOrBlank()) {
@@ -233,6 +246,28 @@ object AppStateBus {
                     map[k] = obj.getString(k)
                 }
                 if (map.isNotEmpty()) _glossary.value = map
+            }
+        }
+        val histJson = sp.getString("historyJson", null)
+        if (!histJson.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(histJson)
+                val list = mutableListOf<SubtitleRecord>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val trans = o.optString("t", "").trim()
+                    if (trans.isNotEmpty()) {
+                        list.add(
+                            SubtitleRecord(
+                                id = o.optLong("id", System.currentTimeMillis() + i),
+                                source = o.optString("s", "screen"),
+                                original = o.optString("o", ""),
+                                translated = trans,
+                            )
+                        )
+                    }
+                }
+                _history.value = list.takeLast(120)
             }
         }
     }
@@ -250,6 +285,8 @@ object AppStateBus {
             .putFloat("baseFontSp", st.baseFontSp)
             .putBoolean("autoScaleFont", st.autoScaleFont)
             .putBoolean("bilingual", st.bilingual)
+            .putString("bilingualOrder", st.bilingualOrder)
+            .putBoolean("highlightGlossary", st.highlightGlossary)
             .putInt("colorTop", st.colorTop)
             .putInt("colorBottom", st.colorBottom)
             .putInt("origColor", st.origColor)
@@ -261,6 +298,8 @@ object AppStateBus {
             .putBoolean("keepPrevLine", st.keepPrevLine)
             .putString("displayMode", st.displayMode)
             .putInt("autoHideSeconds", st.autoHideSeconds)
+            .putInt("overlayX", st.overlayX)
+            .putInt("overlayY", st.overlayY)
             .putString("transEngine", ec.transEngine)
             .putString("sourceLang", ec.sourceLang)
             .putString("targetLang", ec.targetLang)
@@ -280,9 +319,40 @@ object AppStateBus {
             .apply()
     }
 
+    private fun saveHistoryPrefs() {
+        val ctx = appContext ?: return
+        val arr = JSONArray()
+        _history.value.takeLast(80).forEach { rec ->
+            arr.put(
+                JSONObject()
+                    .put("id", rec.id)
+                    .put("s", rec.source)
+                    .put("o", rec.original)
+                    .put("t", rec.translated)
+            )
+        }
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("historyJson", arr.toString())
+            .apply()
+    }
+
     fun updateStyle(context: Context, transform: (MobileLyricsStyle) -> MobileLyricsStyle) {
         _style.value = transform(_style.value)
         saveAll(context)
+    }
+
+    fun saveOverlayPosition(context: Context, x: Int, y: Int) {
+        _style.value = _style.value.copy(overlayX = x, overlayY = y)
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("overlayX", x)
+            .putInt("overlayY", y)
+            .apply()
+    }
+
+    fun resetOverlayPosition(context: Context) {
+        saveOverlayPosition(context, -1, -1)
     }
 
     fun applyPreset(context: Context, preset: LyricsPreset) {
@@ -344,7 +414,11 @@ object AppStateBus {
         val t = translated.trim()
         if (t.isEmpty()) return
         val rec = SubtitleRecord(System.currentTimeMillis(), source, o, t)
-        _history.value = (_history.value + rec).takeLast(120)
+        val curHist = _history.value
+        if (curHist.lastOrNull()?.translated != t) {
+            _history.value = (curHist + rec).takeLast(120)
+            saveHistoryPrefs()
+        }
         if (_subtitleFrozen.value) return
 
         val oldT = _currentTranslated.value
@@ -355,6 +429,49 @@ object AppStateBus {
         _currentTranslated.value = t
         val nextRecent = (_recentLines.value.filterNot { it == t } + t).takeLast(3)
         _recentLines.value = nextRecent
+    }
+
+    fun clearHistory() {
+        _history.value = emptyList()
+        saveHistoryPrefs()
+    }
+
+    fun exportHistorySrt(context: Context): File {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val outFile = File(dir, "qingyi_subtitles.srt")
+        val items = _history.value
+        if (items.isEmpty()) {
+            outFile.writeText("", Charsets.UTF_8)
+            return outFile
+        }
+        val t0 = items.first().id
+        val sb = StringBuilder()
+        fun fmt(ms: Long): String {
+            val s = ms.coerceAtLeast(0L)
+            val h = s / 3600000
+            val m = (s % 3600000) / 60000
+            val sec = (s % 60000) / 1000
+            val rem = s % 1000
+            return String.format(Locale.US, "%02d:%02d:%02d,%03d", h, m, sec, rem)
+        }
+        items.forEachIndexed { idx, item ->
+            val startMs = (item.id - t0).coerceAtLeast(0L)
+            val endMs = if (idx + 1 < items.size) {
+                val nextStart = (items[idx + 1].id - t0).coerceAtLeast(startMs + 1200L)
+                minOf(startMs + 4000L, nextStart - 100L)
+            } else {
+                startMs + 3500L
+            }
+            sb.append(idx + 1).append('\n')
+            sb.append(fmt(startMs)).append(" --> ").append(fmt(endMs)).append('\n')
+            sb.append(item.translated).append('\n')
+            if (item.original.isNotBlank() && item.original != item.translated) {
+                sb.append(item.original).append('\n')
+            }
+            sb.append('\n')
+        }
+        outFile.writeText(sb.toString(), Charsets.UTF_8)
+        return outFile
     }
 
     fun mergeGlossary(context: Context, incoming: Map<String, String>): Int {
@@ -382,8 +499,9 @@ object AppStateBus {
             val last = curList.last()
             curList[curList.lastIndex] = last.copy(original = newOrig.trim(), translated = newTrans.trim())
             _history.value = curList
+            saveHistoryPrefs()
         } else {
-            publishSubtitle("手动", newOrig, newTrans)
+            publishSubtitle("manual", newOrig, newTrans)
         }
     }
 
